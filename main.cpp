@@ -51,7 +51,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.1"
+#define KDS_APP_VERSION L"1.0.2"
 
 using std::wstring;
 using std::vector;
@@ -71,7 +71,8 @@ constexpr int ID_CNT_MINUS = 1300, ID_CNT_PLUS = 1400; // счётчик «ра�
 constexpr int ID_ACHLIST = 1250, ID_ACHSUMMARY = 1251;
 constexpr int ID_EPPROGRESS = 1260;
 constexpr int ID_SET_PATH = 1501, ID_SET_BROWSE = 1502, ID_SET_EXPORT = 1504, ID_SET_RESET = 1505, ID_SET_DARK = 1506,
-              ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508, ID_SET_AUTO_UPDATE = 1510, ID_CHECK_UPDATE = 1511;
+              ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508, ID_SET_AUTO_UPDATE = 1510, ID_CHECK_UPDATE = 1511,
+              ID_SET_DEVELOPER = 1512;
 constexpr int ID_GO_FULL = 1600, ID_GO_BACKBUFFER = 1601, ID_GO_FPS = 1602, ID_GO_TIMELIMIT = 1603,
               ID_GO_AUTOSCROLL = 1604, ID_GO_CURSORS = 1605, ID_GO_APPLY = 1606, ID_GO_MUSIC = 1610,
               ID_GO_MASTER = 1611, ID_GO_BITDEPTH = 1612;
@@ -133,7 +134,7 @@ const wchar_t* RES_AUTO = L"Авто — максимум монитора";
 // Дефолтный Client ID Discord (пусто = RPC выключен, пока пользователь не вставит свой в Настройках).
 // Сюда вписывается реальный ID после создания приложения на портале — статус заработает из коробки.
 const wchar_t* DISCORD_DEFAULT_CLIENT_ID = L"";
-struct Profile { wstring name, dir, exeRel, resolution; int part = 1; wstring note; bool original = true; bool unityBorderless = false; }; // original = участвует в случайном челлендже
+struct Profile { wstring name, dir, exeRel, resolution; int part = 1; wstring note; bool original = true; bool unityBorderless = false; wstring savePath; }; // original = участвует в случайном челлендже
 struct Pack { wstring name, folder, installedDir; }; // .bnd-мод: gamedata/gfxdata/sfxdata
 
 struct Data {
@@ -153,6 +154,7 @@ struct Data {
     bool highDpi = false;
     bool soundsEnabled = true;
     bool autoUpdateCheck = true;
+    bool developerMode = false;
     vector<Profile> profiles;
     int activeProfile = 0;
     vector<Pack> packs;
@@ -168,6 +170,8 @@ HWND g_resCombo = nullptr, g_resStatus = nullptr, g_scaleCombo = nullptr;
 HWND g_chkCompat = nullptr, g_chkAdmin = nullptr, g_chkHdSound = nullptr, g_chkTrack = nullptr, g_chkNoBorders = nullptr;
 HWND g_profList = nullptr, g_packList = nullptr;
 HWND g_statsSummary = nullptr, g_epList = nullptr, g_epTrack = nullptr, g_epLabel = nullptr, g_epProgress = nullptr, g_epGroupBox = nullptr;
+HWND g_btnSaveRead = nullptr, g_btnSaveUnlock = nullptr, g_btnSaveLevels = nullptr;
+HWND g_btnSlotSave = nullptr, g_btnSlotLoad = nullptr, g_btnSnapFolder = nullptr;
 HWND g_caughtVal = nullptr;
 HWND g_achSummary = nullptr, g_achList = nullptr;
 HWND g_pathEdit = nullptr, g_chkDark = nullptr, g_chkDiscord = nullptr, g_discordIdEdit = nullptr;
@@ -179,7 +183,7 @@ HWND g_goLogLogic = nullptr, g_goLogPaint = nullptr, g_goLogSound = nullptr;
 HWND g_slotCombo = nullptr, g_chkSpeedrun = nullptr, g_overlay = nullptr, g_chkProfOriginal = nullptr;
 int g_ovPrefX = 0, g_ovPrefY = 0, g_ovLastScreenW = 0, g_ovLastScreenH = 0;
 HWND g_mutSpeedCombo = nullptr, g_mutAngryCombo = nullptr, g_mutApplyBtn = nullptr, g_mutRollbackBtn = nullptr;
-HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr;
+HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr, g_chkDeveloper = nullptr;
 bool g_srRunning = false, g_srPaused = false;
 ULONGLONG g_srStartTick = 0, g_srAccumMs = 0;
 long long g_srPBms = 0;
@@ -238,12 +242,19 @@ float g_dpiScale = 1.0f;
 constexpr int RES_BANNER_BG = 301, RES_LOGO_KDS = 302, RES_NEIGHBOR_ICON = 303;
 ULONG_PTR g_gdiplusToken = 0;
 std::unique_ptr<Gdiplus::Bitmap> g_bannerBg, g_logoKds, g_neighborIcon;
+// кэш отрендеренного баннера: WM_PAINT делает только BitBlt, перерисовка — только при смене размера/темы/подзаголовка
+HBITMAP g_bannerCache = nullptr;
+int g_bannerCacheW = 0, g_bannerCacheH = 0;
+bool g_bannerCacheDark = false;
+wstring g_bannerCacheSub;
 BOOL(WINAPI* g_allowDarkForWindow)(HWND, BOOL) = nullptr;
 void(WINAPI* g_flushMenuThemes)() = nullptr;
 COLORREF themeBgColor() { return g.darkTheme ? COL_DARK_PANEL : COL_LIGHT_PANEL; }
 COLORREF cardBgColor() { return g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD; }
 COLORREF cardBorderColor() { return g.darkTheme ? COL_DARK_CARD_BORDER : COL_LIGHT_CARD_BORDER; }
 int SC(int v) { return (int)lrintf((float)v * g_dpiScale); } // 96-DPI координаты -> физические
+
+void freeBannerCache(); // forward — определение ниже, у drawBanner
 
 // ----------------------------- обновления: версии, JSON, HTTP -----------------------------
 struct SemVer { int major = 0, minor = 0, patch = 0; bool valid = false; };
@@ -853,9 +864,8 @@ int episodes100() {
     int s = 0; for (int i = 0; i < curCount(); i++) if (done[i] >= eps[i].tricks) s++;
     return s;
 }
-bool allPart3_100() { for (int i = 0; i < 28; i++) { int t = i < 14 ? EPISODES1[i].tricks : EPISODES2[i - 14].tricks; if (g.epDone3[i] < t) return false; } return true; }
-bool season100(int first) { for (int i = first; i < first + (first == 0 ? 6 : 4); i++) if (g.epDone[i] < EPISODES1[i].tricks) return false; return true; }
 bool allPart2_100() { for (int i = 0; i < 14; i++) if (g.epDone2[i] < EPISODES2[i].tricks) return false; return true; }
+bool season100(int first) { for (int i = first; i < first + (first == 0 ? 6 : 4); i++) if (g.epDone[i] < EPISODES1[i].tricks) return false; return true; }
 wstring jsonEscape(const wstring& s) {
     wstring r;
     for (wchar_t c : s) { if (c == L'\\') r += L"\\\\"; else if (c == L'"') r += L"\\\""; else if (c >= 32) r += c; }
@@ -935,6 +945,7 @@ void loadData() {
     g.highDpi = iniGetInt(L"Settings", L"HighDpi", 0) != 0;
     g.soundsEnabled = iniGetInt(L"Settings", L"SoundsEnabled", 1) != 0;
     g.autoUpdateCheck = iniGetInt(L"Settings", L"AutoUpdateCheck", 1) != 0;
+    g.developerMode = iniGetInt(L"Settings", L"DeveloperMode", 0) != 0;
     if (g.discordClientId.empty()) g.discordClientId = DISCORD_DEFAULT_CLIENT_ID;
     for (int i = 0; i < 14; i++) {
         int v = iniGetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), 0);
@@ -960,6 +971,7 @@ void loadData() {
                    iniGetInt(L"Profiles", (p + L"Part").c_str(), 0),
                    iniGet(L"Profiles", (p + L"Note").c_str(), L""),
                    true};
+        pr.savePath = iniGet(L"Profiles", (p + L"SavePath").c_str(), L"");
         wstring origVal = iniGet(L"Profiles", (p + L"Original").c_str(), L"");
         if (origVal.empty()) unknownOrig.push_back(i);
         else pr.original = origVal != L"0";
@@ -1023,6 +1035,7 @@ void saveData() {
     iniSetInt(L"Settings", L"HighDpi", g.highDpi ? 1 : 0);
     iniSetInt(L"Settings", L"SoundsEnabled", g.soundsEnabled ? 1 : 0);
     iniSetInt(L"Settings", L"AutoUpdateCheck", g.autoUpdateCheck ? 1 : 0);
+    iniSetInt(L"Settings", L"DeveloperMode", g.developerMode ? 1 : 0);
     iniSetInt(L"Settings", L"PendingRollback", g_srPendingRollback ? 1 : 0);
     iniSet(L"Settings", L"ChallengeProfileDir", g_srChallengeProfileDir);
     for (int i = 0; i < 14; i++) iniSetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), g.epDone[i]);
@@ -1040,6 +1053,7 @@ void saveData() {
         iniSet(L"Profiles", (p + L"Note").c_str(), g.profiles[i].note);
         iniSetInt(L"Profiles", (p + L"Original").c_str(), g.profiles[i].original ? 1 : 0);
         iniSetInt(L"Profiles", (p + L"UnityBorderless").c_str(), g.profiles[i].unityBorderless ? 1 : 0);
+        if (!g.profiles[i].savePath.empty()) iniSet(L"Profiles", (p + L"SavePath").c_str(), g.profiles[i].savePath);
     }
     iniSetInt(L"Packs", L"Count", (long long)g.packs.size());
     for (size_t i = 0; i < g.packs.size(); i++) {
@@ -1750,23 +1764,7 @@ void updateModInfoForIndex(int idx) {
     if (!desc.empty()) line += L": " + desc;
     SetWindowTextW(g_modInfo, line.c_str());
 }
-bool locateUserData(const Profile& p, wstring& outPath) {
-    wstring folder, pathAttr;
-    getAppData(p, folder, pathAttr);
-    wstring docs = documentsDir();
-    std::vector<wstring> cands;
-    if (!folder.empty()) cands.push_back(docs + L"\\JoWooD\\" + folder + L"\\userdata.ngh");
-    if (!pathAttr.empty() && !folder.empty())
-        cands.push_back(docs + L"\\JoWooD\\" + pathAttr + L"\\" + folder + L"\\userdata.ngh");
-    if (p.part == 2) {
-        cands.push_back(docs + L"\\JoWooD\\NFH2\\userdata.ngh");
-        cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell 2\\userdata.ngh");
-    }
-    cands.push_back(docs + L"\\JoWooD\\NFH1\\userdata.ngh");
-    cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell 1\\userdata.ngh");
-    for (auto& c : cands) if (fileExists(c)) { outPath = c; return true; }
-    return false;
-}
+
 struct SaveLevel { wstring name, state; int score = -1, quota = -1; };
 // --- inflate (raw deflate) для zlib/deflate сейвов ---
 struct BitReader {
@@ -1930,6 +1928,102 @@ bool inflateRaw(const std::string& input, size_t startOffset, std::string& out) 
 
 // ----------------------------- ZIP (.bnd — это ZIP) на своём inflate -----------------------------
 struct ZipEntryInfo { std::string name; uint16_t method = 0; uint32_t compSize = 0, uncompSize = 0; size_t dataOff = 0; };
+bool parseZipEntries(const std::string& bytes, std::vector<ZipEntryInfo>& out);
+bool extractZipEntryData(const std::string& bytes, const ZipEntryInfo& e, std::string& outData);
+
+// Читаем folder из game.xml внутри gamedata.bnd (если на диске нет game.xml — моды/репаки/портативки)
+static wstring folderFromBndGameXml(const Profile& p) {
+    wstring bndPath = profileDataDir(p) + L"\\gamedata.bnd";
+    std::string bytes;
+    if (!readAllBytes(bndPath, bytes)) return L"";
+    std::vector<ZipEntryInfo> entries;
+    if (!parseZipEntries(bytes, entries)) return L"";
+    for (auto& e : entries) {
+        wstring wname(e.name.begin(), e.name.end());
+        if (lower(wname) == L"game.xml") {
+            std::string xmlData;
+            if (!extractZipEntryData(bytes, e, xmlData)) return L"";
+            wstring doc = decodeXmlBytes(xmlData);
+            return getAttrW(doc, L"appdata", L"folder");
+        }
+    }
+    return L"";
+}
+
+// Папка сейва: сначала с диска (game.xml), затем изнутри gamedata.bnd
+static wstring resolveSaveFolder(const Profile& p) {
+    wstring folder, pathAttr;
+    if (getAppData(p, folder, pathAttr)) return folder;
+    return folderFromBndGameXml(p);
+}
+
+// Документы через оба провайдера (FOLDERID_Documents + %USERPROFILE%\Documents на случай рассинхрона OneDrive)
+static std::vector<wstring> documentsRoots() {
+    std::vector<wstring> roots;
+    wstring d1 = documentsDir();
+    if (!d1.empty()) roots.push_back(d1);
+    wchar_t buf[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH) > 0) {
+        wstring d2 = wstring(buf) + L"\\Documents";
+        if (d2 != d1) roots.push_back(d2);
+    }
+    return roots;
+}
+
+bool locateUserData(const Profile& p, wstring& outPath, wstring* errPaths = nullptr) {
+    std::vector<wstring> cands;
+    wstring pkey = profileKey(p.dir);
+    wstring folder = resolveSaveFolder(p);
+
+    // 1) Ручной путь к сейву из launcher.ini (per profile)
+    wstring savePath;
+    for (size_t i = 0; i < g.profiles.size(); i++)
+        if (g.profiles[i].dir == p.dir) {
+            savePath = iniGet(L"Profiles", (L"P" + std::to_wstring(i) + L"SavePath").c_str(), L"");
+            break;
+        }
+    if (!savePath.empty()) {
+        cands.push_back(savePath);
+        if (fileExists(savePath)) { outPath = savePath; return true; }
+    }
+
+    // 2) Внутри папки сборки (портативные сборки/репаки)
+    cands.push_back(p.dir + L"\\userdata.ngh");
+    cands.push_back(p.dir + L"\\bin\\userdata.ngh");
+    cands.push_back(p.dir + L"\\data\\userdata.ngh");
+    cands.push_back(p.dir + L"\\Saves\\userdata.ngh");
+    cands.push_back(p.dir + L"\\save\\userdata.ngh");
+
+    // 3) Документы через оба провайдера
+    for (auto& docs : documentsRoots()) {
+        if (!folder.empty()) cands.push_back(docs + L"\\JoWooD\\" + folder + L"\\userdata.ngh");
+        cands.push_back(docs + L"\\JoWooD\\KDS_" + pkey + L"\\userdata.ngh");  // своя папка мода — приоритет
+        cands.push_back(docs + L"\\JoWooD\\NFH1\\userdata.ngh");               // общий Steam/GOG — только фолбэк
+        cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell 1\\userdata.ngh");
+        cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell\\userdata.ngh");
+        cands.push_back(docs + L"\\JoWooD\\NFH2\\userdata.ngh");
+        cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell 2\\userdata.ngh");
+    }
+
+    // 4) VirtualStore (если папка сборки в Program Files*)
+    wchar_t local[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) {
+        wstring vs = wstring(local) + L"\\VirtualStore";
+        cands.push_back(vs + L"\\Program Files\\JoWooD\\NFH1\\userdata.ngh");
+        cands.push_back(vs + L"\\Program Files (x86)\\JoWooD\\NFH1\\userdata.ngh");
+        cands.push_back(vs + L"\\Program Files\\JoWooD\\Neighbours From Hell 1\\userdata.ngh");
+        cands.push_back(vs + L"\\Program Files\\JoWooD\\Neighbours From Hell\\userdata.ngh");
+        cands.push_back(vs + L"\\Documents\\JoWooD\\NFH1\\userdata.ngh");
+        cands.push_back(vs + L"\\Documents\\JoWooD\\Neighbours From Hell 1\\userdata.ngh");
+    }
+
+    for (auto& c : cands) {
+        if (errPaths) *errPaths += c + L"\r\n";
+        if (fileExists(c)) { outPath = c; return true; }
+    }
+    return false;
+}
+
 bool parseZipLocal(const std::string& bytes, std::vector<ZipEntryInfo>& out);
 // ----------------------------- ZIP writer (Store + CRC32) для пересборки .bnd -----------------------------
 struct ZipOutEntry { std::string name; std::string data; };
@@ -2916,7 +3010,32 @@ int extractZipAllTo(const wstring& zipPath, const wstring& destDir) {
 
 bool parseUserData(const Profile& p, std::vector<SaveLevel>& levels, wstring& usedPath, wstring& err) {
     levels.clear();
-    if (!locateUserData(p, usedPath)) { err = L"userdata.ngh не найден (папка сейвов из game.xml пуста или игра ещё не запускалась)."; return false; }
+    wstring errPaths;
+    if (!locateUserData(p, usedPath, &errPaths)) {
+        // не найден — показываем сообщение со списком проверенных путей и предлагаем выбрать вручную
+        wstring msg = L"userdata.ngh не найден. Игра, вероятно, ещё не запускалась (уровень не пройден).\r\n\r\n"
+                      L"Проверенные пути:\r\n" + errPaths +
+                      L"\r\nВыберите файл userdata.ngh вручную (или нажмите Отмена, чтобы пропустить).";
+        int res = MessageBoxW(nullptr, msg.c_str(), L"userdata.ngh не найден", MB_OKCANCEL | MB_ICONWARNING);
+        if (res == IDCANCEL) { err = L"userdata.ngh не найден."; return false; }
+        // диалог выбора файла
+        OPENFILENAMEW ofn{}; wchar_t szFile[MAX_PATH] = L"";
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = nullptr;
+        ofn.lpstrFilter = L"Файлы сейва (*.ngh)\0*.ngh\0Все файлы (*.*)\0*.*\0";
+        ofn.lpstrFile = szFile; ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
+        ofn.lpstrTitle = L"Укажите файл userdata.ngh";
+        if (!GetOpenFileNameW(&ofn)) { err = L"Путь к userdata.ngh не выбран."; return false; }
+        usedPath = szFile;
+        // сохраняем выбранный путь в профиль (launcher.ini)
+        for (size_t i = 0; i < g.profiles.size(); i++)
+            if (g.profiles[i].dir == p.dir) {
+                g.profiles[i].savePath = usedPath;
+                iniSet(L"Profiles", (L"P" + std::to_wstring(i) + L"SavePath").c_str(), usedPath);
+                break;
+            }
+    }
     std::string bytes;
     if (!readAllBytes(usedPath, bytes)) { err = L"Не удалось прочитать userdata.ngh."; return false; }
     auto looksXml = [](const wstring& t) {
@@ -2962,8 +3081,8 @@ bool parseUserData(const Profile& p, std::vector<SaveLevel>& levels, wstring& us
         int hn = 0;
         for (size_t i = 0; i < bytes.size() && i < 16; i++)
             hn += swprintf_s(hex + hn, 4, L"%02X ", (unsigned char)bytes[i]);
-        err = L"Не расшифровался: ни XOR 0x2F, ни перебор ключа, ни deflate не дали XML —\r\n"
-              L"у этой сборки свой формат сейва (Steam/GOG NFH1).\r\n\r\n"
+        err = L"Формат сейва Steam/GOG NFH1 зашифрован (пока не поддерживается).\r\n"
+              L"Поддерживаются классика и моды (XOR 0x2F).\r\n\r\n"
               L"Файл: " + usedPath + L"\r\n"
               L"Размер: " + std::to_wstring(bytes.size()) + L" байт\r\n"
               L"Первые 16 байт (hex): " + wstring(hex) + L"\r\n\r\n"
@@ -2985,14 +3104,22 @@ bool parseUserData(const Profile& p, std::vector<SaveLevel>& levels, wstring& us
     }
     return true;
 }
-bool unlockAllInSave(const Profile& p, wstring& usedPath) {
-    if (!locateUserData(p, usedPath)) return false;
+bool unlockAllInSave(const Profile& p, wstring& usedPath, wstring& err) {
+    wstring errPaths;
+    if (!locateUserData(p, usedPath, &errPaths)) {
+        err = L"userdata.ngh не найден.\r\n\r\nПроверенные пути:\r\n" + errPaths;
+        return false;
+    }
     std::string bytes;
-    if (!readAllBytes(usedPath, bytes)) return false;
+    if (!readAllBytes(usedPath, bytes)) { err = L"Не удалось прочитать userdata.ngh по пути: " + usedPath; return false; }
     std::string xored = bytes;
     for (size_t i = 0; i < xored.size(); i++) xored[i] = (char)((unsigned char)xored[i] ^ 0x2F);
     wstring doc = decodeXmlBytes(xored);
-    if (doc.find(L"<userdata") == wstring::npos) return false;
+    if (doc.find(L"<userdata") == wstring::npos) {
+        err = L"userdata.ngh найден по пути:\r\n" + usedPath + L"\r\n\r\n"
+              L"Но формат зашифрован (Steam/GOG NFH1, не классика XOR 0x2F) — разблокировка эпизодов не поддерживается.";
+        return false;
+    }
     wstring bak = usedPath + L".bak";
     if (!fileExists(bak)) CopyFileW(usedPath.c_str(), bak.c_str(), FALSE);
     const wchar_t* tags[2] = {L"set", L"level"};
@@ -3930,6 +4057,7 @@ BOOL CALLBACK EnumThemeProc(HWND h, LPARAM lp) {
 }
 void applyTheme(bool dark) {
     g.darkTheme = dark;
+    freeBannerCache(); // смена темы — кэш баннера не валиден
     g_panelBrush = dark ? g_brushDark : g_brushLight;
     if (g_flushMenuThemes) g_flushMenuThemes();
     for (auto* p : g_panels) {
@@ -3987,7 +4115,6 @@ vector<Achievement> getAchievements() {
         {L"Читатель сейвов", L"прочитать userdata.ngh активной сборки", g_saveParsed && g_saveLevelsTotal > 0},
         {L"Круизный мститель", L"эпизод 2.1 (КДС2) на 100%", g.epDone2[0] >= EPISODES2[0].tricks},
         {L"Адские каникулы пройдены", L"все 14 эпизодов КДС2 на 100%", allPart2_100()},
-        {L"Полное собрание", L"все 28 эпизодов Back From Hell на 100%", allPart3_100()},
     };
 }
 void refreshAchievements() {
@@ -4696,9 +4823,11 @@ wstring comboText(HWND c) {
     SendMessageW(c, CB_GETLBTEXT, i, (LPARAM)buf);
     return buf;
 }
+static void updateSaveButtonsState();
 void showPage(int idx) {
     for (int i = 0; i < 5; i++)
         if (g_panels[i]) ShowWindow(g_panels[i], i == idx ? SW_SHOW : SW_HIDE);
+    if (idx == 2) updateSaveButtonsState(); // вкладка «Эпизоды и статистика»
 }
 
 // ----------------------------- UI: списки -----------------------------
@@ -4728,6 +4857,7 @@ void updateProfileLabel() {
                                               : L"СЛАДКАЯ МЕСТЬ · FAN LAUNCHER";
         if (sub != g_bannerSub) {
             g_bannerSub = sub;
+            freeBannerCache(); // новый подзаголовок — перерисовываем кэш баннера
             if (g_main) InvalidateRect(g_main, nullptr, FALSE);
         }
     }
@@ -4901,6 +5031,68 @@ static void updateUnityControlsState() {
     en(g_mutRollbackBtn);
 }
 
+// Быстрая (без MessageBox) проверка: зашифрован ли userdata.ngh форматом Steam/GOG NFH1.
+// Возвращает true, если файл найден, но не расшифровывается XOR 0x2F/plain/deflate.
+static bool isSaveEncrypted(const Profile& p) {
+    wstring path;
+    wstring errPaths;
+    if (!locateUserData(p, path, &errPaths)) return false; // файла нет — не считаем зашифрованным
+    std::string bytes;
+    if (!readAllBytes(path, bytes)) return false;
+    if (bytes.size() < 16) return false;
+    // заголовок B2 2E CD 55… — 징 Steam/GOG NFH1 зашифрованного формата
+    if (bytes[0] == 0xB2 && bytes[1] == 0x2E && bytes[2] == 0xCD && bytes[3] == 0x55) return true;
+    // иначе пробуем XOR 0x2F → ищем <userdata
+    std::string xored = bytes;
+    for (size_t i = 0; i < xored.size(); i++) xored[i] = (char)((unsigned char)xored[i] ^ 0x2F);
+    wstring doc = decodeXmlBytes(xored);
+    if (doc.find(L"<userdata") != wstring::npos) return false; // классика, расшифровывается
+    // пробуем открытый XML
+    doc = decodeXmlBytes(bytes);
+    if (doc.find(L"<userdata") != wstring::npos) return false;
+    return true; // не удалось расшифровать — считаем зашифрованным
+}
+
+// Состояние кнопок сейвов/слотов на вкладке «Эпизоды и статистика».
+static void updateSaveButtonsState() {
+    bool unity = false;
+    bool encrypted = false;
+    if (auto* pr = activeProfile()) {
+        unity = isUnityProfile(*pr);
+        if (!unity) encrypted = isSaveEncrypted(*pr);
+    }
+    auto en = [](HWND h, bool v) { if (h) EnableWindow(h, v); };
+    if (unity) {
+        en(g_btnSaveRead, false);
+        en(g_btnSaveUnlock, false);
+        en(g_btnSaveLevels, false);
+        en(g_btnSlotSave, false);
+        en(g_btnSlotLoad, false);
+        en(g_btnSnapFolder, false);
+        en(g_slotCombo, false);
+        if (g_saveInfo)
+            SetWindowTextW(g_saveInfo, L"Unity-ремастер: сейвы userdata.ngh и .bnd не используются.");
+    } else if (encrypted) {
+        en(g_btnSaveRead, false);
+        en(g_btnSaveUnlock, false);
+        en(g_btnSaveLevels, true);
+        en(g_btnSlotSave, true);
+        en(g_btnSlotLoad, true);
+        en(g_btnSnapFolder, true);
+        en(g_slotCombo, true);
+        if (g_saveInfo)
+            SetWindowTextW(g_saveInfo, L"Переиздание Steam/GOG NFH1 — формат userdata.ngh зашифрован (не поддерживается).");
+    } else {
+        en(g_btnSaveRead, true);
+        en(g_btnSaveUnlock, true);
+        en(g_btnSaveLevels, true);
+        en(g_btnSlotSave, true);
+        en(g_btnSlotLoad, true);
+        en(g_btnSnapFolder, true);
+        en(g_slotCombo, true);
+    }
+}
+
 void createGamePage(HWND p) {
     mkStatic(p, L"Сборка / мод:", 12, 12, 200, 18);
     g_profileCombo = mk(p, L"COMBOBOX", L"", 12, 34, 258, 220, ID_PROFILE_COMBO,
@@ -4915,7 +5107,8 @@ void createGamePage(HWND p) {
     g_sessionLbl = mkStatic(p, L"", 12, 86, 540, 20);
     g_chkSpeedrun = mk(p, L"BUTTON", L"Спидран-оверлей (F9/F10)", 700, 86, 160, 20, ID_OPT_SPEEDRUN,
                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-    SendMessageW(g_chkSpeedrun, BM_SETCHECK, g.speedrunEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkSpeedrun, BM_SETCHECK, (g.speedrunEnabled && g.developerMode) ? BST_CHECKED : BST_UNCHECKED, 0);
+    ShowWindow(g_chkSpeedrun, g.developerMode ? SW_SHOW : SW_HIDE);
 
     mk(p, L"BUTTON", L"Графика и совместимость", 12, 112, 824, 252, 0, WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
     mkStatic(p, L"Разрешение (своё для каждой сборки):", 24, 136, 260, 20);
@@ -5101,17 +5294,17 @@ void createStatsPage(HWND p) {
     SendMessageW(g_caughtVal, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
     mkButton(p, L"+", 382, 356, 36, 26, ID_CNT_PLUS);
     mkStatic(p, L"Пакости и эпизоды на 100% считаются сами из списка эпизодов выше.", 440, 360, 380, 20);
-    mkButton(p, L"📁 Прочитать сейв сборки (userdata.ngh)", 12, 404, 300, 26, ID_SAVE_READ);
-    mkButton(p, L"🔓 Разблокировать все эпизоды в сейве…", 324, 404, 340, 26, ID_SAVE_UNLOCK);
-    mkButton(p, L"Уровни из .bnd", 676, 404, 140, 26, ID_SAVE_LEVELS);
+    g_btnSaveRead = mkButton(p, L"📁 Прочитать сейв сборки (userdata.ngh)", 12, 404, 300, 26, ID_SAVE_READ);
+    g_btnSaveUnlock = mkButton(p, L"🔓 Разблокировать все эпизоды в сейве…", 324, 404, 340, 26, ID_SAVE_UNLOCK);
+    g_btnSaveLevels = mkButton(p, L"Уровни из .bnd", 676, 404, 140, 26, ID_SAVE_LEVELS);
     mkStatic(p, L"Слот сейва:", 12, 438, 90, 20);
     const wchar_t* slotNames[] = {L"Основной", L"Слот 2", L"Слот 3"};
     g_slotCombo = mk(p, L"COMBOBOX", L"", 106, 434, 150, 80, ID_SLOT_COMBO,
                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_OWNERDRAWVARIABLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL);
     comboFill(g_slotCombo, slotNames, 3, slotNames[std::clamp(g.saveSlot, 1, 3) - 1]);
-    mkButton(p, L"Сохранить в слот", 266, 434, 180, 26, ID_SLOT_SAVE);
-    mkButton(p, L"Загрузить слот", 456, 434, 180, 26, ID_SLOT_LOAD);
-    mkButton(p, L"Папка снимков…", 646, 434, 170, 26, ID_SNAP_FOLDER);
+    g_btnSlotSave = mkButton(p, L"Сохранить в слот", 266, 434, 180, 26, ID_SLOT_SAVE);
+    g_btnSlotLoad = mkButton(p, L"Загрузить слот", 456, 434, 180, 26, ID_SLOT_LOAD);
+    g_btnSnapFolder = mkButton(p, L"Папка снимков…", 646, 434, 170, 26, ID_SNAP_FOLDER);
     g_saveInfo = mkStatic(p, L"Сейв активной сборки не прочитан.", 12, 464, 824, 20, SS_PATHELLIPSIS);
 }
 
@@ -5120,7 +5313,9 @@ void createAchPage(HWND p) {
     SendMessageW(g_achSummary, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
     mkStatic(p, L"часть открывается сама — от пакостей, эпизодов на 100% и времени", 420, 12, 416, 20);
     g_achList = mk(p, L"LISTBOX", L"", 12, 40, 824, 400, ID_ACHLIST,
-                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LBS_NOINTEGRALHEIGHT | WS_VSCROLL);
+                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LBS_NOINTEGRALHEIGHT | WS_VSCROLL |
+                   LBS_OWNERDRAWFIXED | LBS_HASSTRINGS);
+    SendMessageW(g_achList, LB_SETITEMHEIGHT, 0, SC(22));
 }
 
 // ----------------------------- папка / пакеты -----------------------------
@@ -5395,7 +5590,7 @@ void togglePlay() {
     g_startedTick = GetTickCount64();
     g_sessionStartUnix = (long long)time(nullptr);
     discordRequestUpdate();
-    if (g.speedrunEnabled) srStart();
+    if (g.developerMode && g.speedrunEnabled) srStart();
     if (g.soundsEnabled) MessageBeep(MB_OK);
     SetWindowTextW(g_playBtn, L"■  Завершить");
     SetTimer(g_main, TIMER_ID, 1000, nullptr);
@@ -5447,7 +5642,7 @@ void resetStats() {
     for (int i = 0; i < 14; i++) g.epDone[i] = 0;
     for (int i = 0; i < 14; i++) g.epDone2[i] = 0;
     for (int i = 0; i < 28; i++) g.epDone3[i] = 0;
-    for (int i = 0; i < 17; i++) iniSetInt(L"Achievements", (L"Ach" + std::to_wstring(i)).c_str(), 0);
+    for (int i = 0; i < 16; i++) iniSetInt(L"Achievements", (L"Ach" + std::to_wstring(i)).c_str(), 0);
     saveData(); fillEpisodeList(); refreshStatsLabels(); refreshAchievements();
     MessageBoxW(g_main, L"Чистый старт. Доставай соседа!", L"Готово", MB_OK | MB_ICONINFORMATION);
 }
@@ -5519,6 +5714,9 @@ void createSettingsPage(HWND p) {
     g_chkSounds = mk(p, L"BUTTON", L"Звуки лаунчера", 440, 418, 200, 22, ID_SET_SOUNDS,
                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkSounds, BM_SETCHECK, g.soundsEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    g_chkDeveloper = mk(p, L"BUTTON", L"Режим разработчика", 650, 418, 170, 22, ID_SET_DEVELOPER,
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    SendMessageW(g_chkDeveloper, BM_SETCHECK, g.developerMode ? BST_CHECKED : BST_UNCHECKED, 0);
     mkStatic(p, L"Discord Client ID:", 12, 440, 110, 20);
     g_discordIdEdit = mk(p, L"EDIT", g.discordClientId.c_str(), 126, 438, 300, 24, ID_SET_DISCORDID,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL);
@@ -5533,6 +5731,39 @@ void createSettingsPage(HWND p) {
 LRESULT CALLBACK PanelSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_DRAWITEM) {
         DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->hwndItem == g_achList) {
+            HDC hdc = dis->hDC;
+            RECT rc = dis->rcItem;
+            bool selected = (dis->itemState & ODS_SELECTED) != 0;
+            bool dark = g.darkTheme;
+            COLORREF bg = selected ? (dark ? RGB(70, 50, 20) : RGB(255, 230, 180))
+                                   : (dark ? COL_DARK_CARD : COL_LIGHT_CARD);
+            COLORREF fg = selected ? RGB(255, 255, 255) : (dark ? COL_DARK_TEXT : RGB(42, 33, 19));
+            HBRUSH fill = CreateSolidBrush(bg);
+            FillRect(hdc, &rc, fill);
+            DeleteObject(fill);
+            if (selected) {
+                HPEN pen = CreatePen(PS_SOLID, 1, COL_ACCENT);
+                HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+                HBRUSH oldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+                SelectObject(hdc, oldPen);
+                SelectObject(hdc, oldBrush);
+                DeleteObject(pen);
+            }
+            wchar_t buf[256] = {};
+            SendMessageW(g_achList, LB_GETTEXT, dis->itemID, (LPARAM)buf);
+            HFONT f = (HFONT)SendMessageW(g_achList, WM_GETFONT, 0, 0);
+            HGDIOBJ oF = f ? SelectObject(hdc, f) : nullptr;
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, fg);
+            RECT rcText = rc;
+            rcText.left += SC(6);
+            rcText.right -= SC(6);
+            DrawTextW(hdc, buf, -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (oF) SelectObject(hdc, oF);
+            return TRUE;
+        }
         if (dis->CtlType == ODT_COMBOBOX) { drawComboEdit(dis); return TRUE; }
         if (dis->CtlType == ODT_LISTBOX) { drawComboList(dis, nullptr); return TRUE; }
     }
@@ -5598,12 +5829,33 @@ void drawCoverImage(Gdiplus::Graphics& g, Gdiplus::Image* img, const Gdiplus::Re
     }
     g.DrawImage(img, dst, cropX, cropY, cropW, cropH, Gdiplus::UnitPixel);
 }
+void freeBannerCache() {
+    if (g_bannerCache) { DeleteObject(g_bannerCache); g_bannerCache = nullptr; }
+    g_bannerCacheW = g_bannerCacheH = 0;
+    g_bannerCacheDark = false;
+    g_bannerCacheSub.clear();
+}
+
 void drawBanner(HDC hdc, const RECT& rc) {
     int W = rc.right - rc.left, H = rc.bottom - rc.top;
     if (W <= 0 || H <= 0) return;
-    COLORREF bg = themeBgColor();
-    if (!g_gdiplusToken) { // запасной вариант без GDI+
-        HBRUSH b = CreateSolidBrush(bg);
+    bool dark = g.darkTheme;
+    // кэш валиден — только быстрый BitBlt
+    if (g_bannerCache && g_bannerCacheW == W && g_bannerCacheH == H &&
+        g_bannerCacheDark == dark && g_bannerCacheSub == g_bannerSub) {
+        HDC mdc = CreateCompatibleDC(hdc);
+        if (mdc) {
+            HBITMAP old = (HBITMAP)SelectObject(mdc, g_bannerCache);
+            BitBlt(hdc, rc.left, rc.top, W, H, mdc, 0, 0, SRCCOPY);
+            SelectObject(mdc, old);
+            DeleteDC(mdc);
+        }
+        return;
+    }
+    // иначе — перерисовываем кэш (смена размера, темы или подзаголовка)
+    freeBannerCache();
+    if (!g_gdiplusToken) {
+        HBRUSH b = CreateSolidBrush(themeBgColor());
         FillRect(hdc, &rc, b);
         DeleteObject(b);
         return;
@@ -5614,7 +5866,7 @@ void drawBanner(HDC hdc, const RECT& rc) {
     g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-    BYTE bgR = GetRValue(bg), bgG = GetGValue(bg), bgB = GetBValue(bg);
+    BYTE bgR = GetRValue(themeBgColor()), bgG = GetGValue(themeBgColor()), bgB = GetBValue(themeBgColor());
     Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, bgR, bgG, bgB));
     g.FillRectangle(&bgBrush, 0, 0, W, H);
     Gdiplus::RectF br((float)SC(6), (float)SC(6), (float)(W - SC(12)), (float)SC(86));
@@ -5624,9 +5876,7 @@ void drawBanner(HDC hdc, const RECT& rc) {
         Gdiplus::GraphicsPath clip;
         addRoundRectPath(clip, br, rad);
         g.SetClip(&clip, Gdiplus::CombineModeIntersect);
-        // фоновая картинка (золотой дамаск) "как cover"
         drawCoverImage(g, g_bannerBg.get(), br);
-        // затемнение слева под логотип + лёгкий тёплый тон
         Gdiplus::LinearGradientBrush leftShade(
             Gdiplus::PointF(br.X, br.Y), Gdiplus::PointF(br.X + br.Width * 0.55f, br.Y),
             Gdiplus::Color(165, 28, 17, 8), Gdiplus::Color(25, 28, 17, 8));
@@ -5634,7 +5884,6 @@ void drawBanner(HDC hdc, const RECT& rc) {
         g.FillRectangle(&leftShade, br);
         Gdiplus::SolidBrush dim(Gdiplus::Color(26, 12, 8, 2));
         g.FillRectangle(&dim, br);
-        // плавный fade снизу в цвет фона окна
         float fadeTop = br.Y + br.Height * 0.58f;
         Gdiplus::LinearGradientBrush fade(
             Gdiplus::PointF(br.X, fadeTop), Gdiplus::PointF(br.X, br.Y + br.Height + 1.0f),
@@ -5642,8 +5891,6 @@ void drawBanner(HDC hdc, const RECT& rc) {
         fade.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
         Gdiplus::RectF fadeRect(br.X, fadeTop, br.Width, br.Y + br.Height - fadeTop);
         g.FillRectangle(&fade, fadeRect);
-        // заголовок всегда рисуем чётким текстом; PNG-логотип (302) не перекрываем,
-        // чтобы надпись не пропадала, если в PNG только картинка (например, голова)
         float logoRight = br.X + SC(22);
         float contentRight = br.X + br.Width - SC(22);
         {
@@ -5661,7 +5908,6 @@ void drawBanner(HDC hdc, const RECT& rc) {
             g.DrawString(L"КАК ДОСТАТЬ СОСЕДА", -1, &font, tr, &sf, &tb);
             logoRight = tr.X + tr.Width + SC(8);
         }
-        // подпись справа
         {
             Gdiplus::FontFamily ff(L"Segoe UI");
             Gdiplus::Font font(&ff, (float)SC(13), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -5681,15 +5927,41 @@ void drawBanner(HDC hdc, const RECT& rc) {
         }
     }
     g.Restore(saved);
-    // тонкая рамка баннера
     {
         Gdiplus::GraphicsPath path;
         addRoundRectPath(path, br, rad);
         Gdiplus::Pen border(Gdiplus::Color(190, 250, 214, 140), (float)(std::max)(1, SC(1)));
         g.DrawPath(&border, &path);
     }
-    Gdiplus::Graphics screen(hdc);
-    screen.DrawImage(&back, 0, 0, W, H);
+    // сохраняем в кэш HBITMAP
+    {
+        Gdiplus::Rect rect(0, 0, W, H);
+        Gdiplus::BitmapData bd;
+        if (back.LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
+            BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+            bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; // top-down
+            bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            g_bannerCache = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (g_bannerCache && bits) {
+                memcpy(bits, bd.Scan0, (size_t)bd.Stride * (size_t)H);
+                g_bannerCacheW = W; g_bannerCacheH = H;
+                g_bannerCacheDark = dark;
+                g_bannerCacheSub = g_bannerSub;
+            }
+            back.UnlockBits(&bd);
+        }
+    }
+    // BitBlt кэша на экран
+    HDC mdc = CreateCompatibleDC(hdc);
+    if (mdc && g_bannerCache) {
+        HBITMAP old = (HBITMAP)SelectObject(mdc, g_bannerCache);
+        BitBlt(hdc, rc.left, rc.top, W, H, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old);
+        DeleteDC(mdc);
+    } else if (mdc) {
+        DeleteDC(mdc);
+    }
 }
 
 // ----------------------------- главный WndProc -----------------------------
@@ -5701,8 +5973,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         g_dpiScale = (float)LOWORD(wp) / 96.0f;
         RECT* pr = (RECT*)lp;
-        SetWindowPos(hwnd, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT cur{}; GetWindowRect(hwnd, &cur);
+        // защита от пинг-понга SetWindowPos -> WM_DPICHANGED: переставляем только если прямоугольник отличается
+        if (cur.left != pr->left || cur.top != pr->top ||
+            cur.right - cur.left != pr->right - pr->left || cur.bottom - cur.top != pr->bottom - pr->top) {
+            SetWindowPos(hwnd, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         applyTheme(g.darkTheme);
         return 0;
     }
@@ -5971,6 +6248,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             saveData(); refreshAllLists();
             updateUnityBorderlessCheckbox();
             updateUnityControlsState();
+            updateSaveButtonsState();
             return 0;
         }
         if (code == CBN_SELCHANGE && id == ID_SCALE_FILTER) {
@@ -6007,6 +6285,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (code == BN_CLICKED && id == ID_SET_AUTO_UPDATE) {
             g.autoUpdateCheck = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
             saveData();
+            return 0;
+        }
+        if (code == BN_CLICKED && id == ID_SET_DEVELOPER) {
+            g.developerMode = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            saveData();
+            // сразу показать/скрыть чекбокс спидрана на вкладке «Игра»
+            if (g_chkSpeedrun) ShowWindow(g_chkSpeedrun, g.developerMode ? SW_SHOW : SW_HIDE);
+            if (!g.developerMode) {
+                // выключаем спидраны: снимаем хоткеи, закрываем оверлей
+                UnregisterHotKey(hwnd, 100);
+                UnregisterHotKey(hwnd, 101);
+                srFinish();
+            }
             return 0;
         }
         if (code == BN_CLICKED && id == ID_CHECK_UPDATE) {
@@ -6050,6 +6341,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (code == BN_CLICKED && id == ID_OPT_SPEEDRUN) {
+            if (!g.developerMode) return 0; // спидраны только в режиме разработчика
             g.speedrunEnabled = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
             saveData();
             if (g.speedrunEnabled) {
@@ -6781,10 +7073,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (MessageBoxW(hwnd, L"Разблокировать все эпизоды в сейве активной сборки?\r\n\r\n"
                                   L"Оригинал сохранится рядом как userdata.ngh.bak.", L"Сейв", MB_YESNO | MB_ICONQUESTION) != IDYES)
                 return 0;
-            wstring used;
-            if (unlockAllInSave(*pr, used)) {
+            wstring used, err;
+            if (unlockAllInSave(*pr, used, err)) {
                 std::vector<SaveLevel> levels;
-                wstring err;
                 parseUserData(*pr, levels, used, err);
                 g_saveParsed = true;
                 g_saveLevelsTotal = (int)levels.size();
@@ -6793,8 +7084,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                                 L" (оригинал — userdata.ngh.bak)").c_str());
                 checkAchievements(true);
             } else {
-                MessageBoxW(hwnd, L"Не удалось: userdata.ngh не найден или не расшифровался XOR 0x2F у этой сборки.",
-                            L"Сейв", MB_OK | MB_ICONWARNING);
+                MessageBoxW(hwnd, err.c_str(), L"Сейв", MB_OK | MB_ICONWARNING);
             }
             return 0;
         }
@@ -6811,6 +7101,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_appClosing = true;
         if (g_hasProc) { TerminateProcess(g_proc.hProcess, 0); g_hasProc = false; }
         if (g_overlay) { DestroyWindow(g_overlay); g_overlay = nullptr; }
+        freeBannerCache(); // освобождаем кэш баннера при выходе
         PostQuitMessage(0);
         return 0;
     }
@@ -7118,7 +7409,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     wc.hIconSm = wc.hIcon;
     if (!RegisterClassExW(&wc)) return 1;
 
-    DWORD mainStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD mainStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT winRect{0, 0, SC(888), SC(678)}; // нужен именно client 888x678 — иначе при DPI 125/150% края обрезаются
     // AdjustWindowRectExForDpi (с фолбэком на AdjustWindowRectEx) — клиент 888x678 при любом DPI
     {
@@ -7194,7 +7485,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
             g_ovLastScreenH = sh;
             SetTimer(g_overlay, 1, 50, nullptr);
         }
-        if (g.speedrunEnabled) {
+        if (g.developerMode && g.speedrunEnabled) {
             RegisterHotKey(hwnd, 100, 0, VK_F9);
             RegisterHotKey(hwnd, 101, 0, VK_F10);
         }
