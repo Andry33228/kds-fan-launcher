@@ -8,8 +8,11 @@ echo Compiling resources (embedded wrappers\ddraw.dll) ...
 rc /nologo /fo kds.res kds.rc
 if errorlevel 1 echo RC FAILED & exit /b 1
 echo Compiling main.cpp -^> KDSFanLauncher.exe ...
-cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE main.cpp kds.res /Fe:KDSFanLauncher.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib gdiplus.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib uuid.lib
+if exist KDSFanLauncher.exe del KDSFanLauncher.exe >nul 2>&1
+cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE main.cpp kds.res /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib gdiplus.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib uuid.lib winhttp.lib
 if errorlevel 1 echo BUILD FAILED & exit /b 1
+if not exist main.exe echo BUILD FAILED: main.exe missing & exit /b 1
+move /y main.exe KDSFanLauncher.exe >nul
 if exist main.obj del main.obj
 if exist kds.res del kds.res
 echo.

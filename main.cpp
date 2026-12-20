@@ -17,17 +17,23 @@
 #include <uxtheme.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <stdlib.h>
+#include <wchar.h>
 #include <ctime>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #pragma comment(lib, "gdiplus.lib")
@@ -41,6 +47,11 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "winhttp.lib")
+
+// Единственная константа версии приложения. kds.rc содержит те же числа/строки
+// (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
+#define KDS_APP_VERSION L"1.0.1"
 
 using std::wstring;
 using std::vector;
@@ -60,7 +71,7 @@ constexpr int ID_CNT_MINUS = 1300, ID_CNT_PLUS = 1400; // счётчик «ра�
 constexpr int ID_ACHLIST = 1250, ID_ACHSUMMARY = 1251;
 constexpr int ID_EPPROGRESS = 1260;
 constexpr int ID_SET_PATH = 1501, ID_SET_BROWSE = 1502, ID_SET_EXPORT = 1504, ID_SET_RESET = 1505, ID_SET_DARK = 1506,
-              ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508;
+              ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508, ID_SET_AUTO_UPDATE = 1510, ID_CHECK_UPDATE = 1511;
 constexpr int ID_GO_FULL = 1600, ID_GO_BACKBUFFER = 1601, ID_GO_FPS = 1602, ID_GO_TIMELIMIT = 1603,
               ID_GO_AUTOSCROLL = 1604, ID_GO_CURSORS = 1605, ID_GO_APPLY = 1606, ID_GO_MUSIC = 1610,
               ID_GO_MASTER = 1611, ID_GO_BITDEPTH = 1612;
@@ -141,6 +152,7 @@ struct Data {
     int saveSlot = 1;
     bool highDpi = false;
     bool soundsEnabled = true;
+    bool autoUpdateCheck = true;
     vector<Profile> profiles;
     int activeProfile = 0;
     vector<Pack> packs;
@@ -200,7 +212,7 @@ LRESULT CALLBACK HeaderSubclassProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_
 wstring srCategoryName(int cat);
 // -------- TGA preview (loading.tga) --------
 struct TgaImage { int w = 0, h = 0, bpp = 0; bool topDown = false; std::vector<uint8_t> rgba; }; // BGRA
-struct TgaSource { wstring desc; wstring fullPath; std::string entryName; bool fromBnd = false; int bpp = 0; };
+struct TgaSource { wstring desc; wstring fullPath; std::string entryName; bool fromBnd = false; int bpp = 0; int w = 0, h = 0; wstring inner; };
 bool decodeTga(const std::string& data, TgaImage& out);
 std::vector<TgaSource> findLoadingTgas(const Profile& p);
 void showTgaPreview(HWND owner, const Profile& p);
@@ -232,6 +244,556 @@ COLORREF themeBgColor() { return g.darkTheme ? COL_DARK_PANEL : COL_LIGHT_PANEL;
 COLORREF cardBgColor() { return g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD; }
 COLORREF cardBorderColor() { return g.darkTheme ? COL_DARK_CARD_BORDER : COL_LIGHT_CARD_BORDER; }
 int SC(int v) { return (int)lrintf((float)v * g_dpiScale); } // 96-DPI координаты -> физические
+
+// ----------------------------- обновления: версии, JSON, HTTP -----------------------------
+struct SemVer { int major = 0, minor = 0, patch = 0; bool valid = false; };
+
+static wstring trimW(const wstring& s) {
+    size_t b = s.find_first_not_of(L" \t\r\n");
+    if (b == wstring::npos) return L"";
+    size_t e = s.find_last_not_of(L" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+static SemVer parseSemver(const wstring& raw) {
+    SemVer v;
+    wstring s = trimW(raw);
+    if (s.size() > 1 && (s[0] == L'v' || s[0] == L'V')) s = s.substr(1);
+    size_t plus = s.find(L'+'); if (plus != wstring::npos) s = s.substr(0, plus);
+    size_t dash = s.find(L'-'); if (dash != wstring::npos) s = s.substr(0, dash);
+    int nums[3] = {0, 0, 0};
+    int got = 0;
+    size_t start = 0;
+    while (got < 3) {
+        size_t dot = s.find(L'.', start);
+        wstring part = (dot == wstring::npos) ? s.substr(start) : s.substr(start, dot - start);
+        if (part.empty()) { v.valid = false; return v; }
+        for (wchar_t c : part) if (c < L'0' || c > L'9') { v.valid = false; return v; }
+        nums[got++] = (int)wcstol(part.c_str(), nullptr, 10);
+        if (dot == wstring::npos) break;
+        start = dot + 1;
+    }
+    if (got != 3) { v.valid = false; return v; }
+    v.major = nums[0]; v.minor = nums[1]; v.patch = nums[2]; v.valid = true;
+    return v;
+}
+
+static int compareSemver(const wstring& a, const wstring& b) {
+    SemVer x = parseSemver(a), y = parseSemver(b);
+    if (!x.valid || !y.valid) return 0;
+    if (x.major != y.major) return x.major < y.major ? -1 : 1;
+    if (x.minor != y.minor) return x.minor < y.minor ? -1 : 1;
+    if (x.patch != y.patch) return x.patch < y.patch ? -1 : 1;
+    return 0;
+}
+
+static size_t findJsonObjectEnd(const wstring& j, size_t start) {
+    int depth = 0;
+    bool inStr = false, esc = false;
+    for (size_t i = start; i < j.size(); i++) {
+        wchar_t c = j[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == L'\\') esc = true;
+            else if (c == L'"') inStr = false;
+        } else {
+            if (c == L'"') inStr = true;
+            else if (c == L'{') depth++;
+            else if (c == L'}') { depth--; if (depth == 0) return i + 1; }
+        }
+    }
+    return j.size();
+}
+
+static wstring jsonUnescape(const wstring& s) {
+    wstring out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] != '\\' || i + 1 >= s.size()) { out += s[i]; continue; }
+        wchar_t e = s[++i];
+        switch (e) {
+        case L'"': out += L'"'; break;
+        case L'\\': out += L'\\'; break;
+        case L'/': out += L'/'; break;
+        case L'b': out += L'\b'; break;
+        case L'f': out += L'\f'; break;
+        case L'n': out += L'\n'; break;
+        case L'r': out += L'\r'; break;
+        case L't': out += L'\t'; break;
+        case L'u': {
+            if (i + 4 < s.size()) {
+                unsigned code = (unsigned)wcstol(s.substr(i + 1, 4).c_str(), nullptr, 16);
+                i += 4;
+                if (code >= 0xD800 && code <= 0xDBFF && i + 6 < s.size() && s[i + 1] == L'\\' && s[i + 2] == L'u') {
+                    unsigned lo = (unsigned)wcstol(s.substr(i + 3, 4).c_str(), nullptr, 16);
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        code = 0x10000u + ((code - 0xD800u) << 10) + (lo - 0xDC00u);
+                        i += 6;
+                    }
+                }
+                if (code <= 0xFFFF) out += (wchar_t)code;
+                else {
+                    unsigned v = code - 0x10000u;
+                    out += (wchar_t)(0xD800 + (v >> 10));
+                    out += (wchar_t)(0xDC00 + (v & 0x3FF));
+                }
+            }
+            break;
+        }
+        default: out += L'\\'; out += e; break;
+        }
+    }
+    return out;
+}
+
+static wstring jsonStringValue(const wstring& obj, const wchar_t* key) {
+    wstring pat = L"\""; pat += key; pat += L"\"";
+    size_t pos = 0;
+    while ((pos = obj.find(pat, pos)) != wstring::npos) {
+        size_t i = pos + pat.size();
+        auto skip = [&]() { while (i < obj.size() && (obj[i] == L' ' || obj[i] == L'\t' || obj[i] == L'\r' || obj[i] == L'\n')) i++; };
+        skip();
+        if (i >= obj.size() || obj[i] != L':') { pos += pat.size(); continue; }
+        i++;
+        skip();
+        if (i >= obj.size() || obj[i] != L'"') { pos += pat.size(); continue; }
+        size_t start = ++i;
+        bool esc = false;
+        size_t end = obj.size();
+        for (; i < obj.size(); i++) {
+            if (esc) esc = false;
+            else if (obj[i] == L'\\') esc = true;
+            else if (obj[i] == L'"') { end = i; break; }
+        }
+        return jsonUnescape(obj.substr(start, end - start));
+    }
+    return L"";
+}
+
+static bool jsonFindAsset(const wstring& json, const wchar_t* prefix, wstring& name, wstring& url) {
+    size_t assets = json.find(L"\"assets\"");
+    if (assets == wstring::npos) return false;
+    size_t bracket = json.find(L'[', assets);
+    if (bracket == wstring::npos) return false;
+    size_t i = bracket + 1;
+    while (i < json.size()) {
+        while (i < json.size() && (json[i] == L' ' || json[i] == L'\t' || json[i] == L'\r' || json[i] == L'\n' || json[i] == L',')) i++;
+        if (i >= json.size()) break;
+        if (json[i] == L']') break;
+        if (json[i] != L'{') { i++; continue; }
+        size_t end = findJsonObjectEnd(json, i);
+        wstring obj = json.substr(i, end - i);
+        wstring n = jsonStringValue(obj, L"name");
+        wstring u = jsonStringValue(obj, L"browser_download_url");
+        if (!n.empty() && !u.empty() && n.rfind(prefix, 0) == 0) { name = n; url = u; return true; }
+        i = end;
+    }
+    return false;
+}
+
+struct UpdateInfo {
+    bool ok = false;
+    bool hasUpdate = false;
+    bool offline = false;
+    wstring tag;
+    wstring version;
+    wstring releaseUrl;
+    wstring assetName;
+    wstring assetUrl;
+    wstring assetKind; // "exe" | "zip"
+    wstring description;
+    wstring error;
+};
+
+static HINTERNET winHttpSession(DWORD timeoutMs) {
+    HINTERNET s = WinHttpOpen(L"KDSFanLauncher/" KDS_APP_VERSION, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, 0, 0);
+    if (!s) return nullptr;
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
+    WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(s, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    WinHttpSetTimeouts(s, 5000, 5000, 10000, timeoutMs);
+    return s;
+}
+
+static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url) {
+    const wchar_t* p = url.c_str();
+    size_t scheme = wcsstr(p, L"://") - p + 3;
+    const wchar_t* q = url.c_str() + scheme;
+    const wchar_t* slash = q;
+    while (*slash && *slash != L'/') ++slash;
+    size_t slashPos = (size_t)(slash - url.c_str());
+    wstring host = url.substr(scheme, slashPos - scheme);
+    wstring path = slashPos < url.size() ? url.substr(slashPos) : L"/";
+    const wchar_t* accept[] = { L"*/*" };
+    HINTERNET conn = WinHttpConnect(sess, host.c_str(), 443, 0);
+    if (!conn) return nullptr;
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, nullptr, accept, 0);
+    WinHttpCloseHandle(conn);
+    return req;
+}
+
+static bool httpGetUtf8(const wstring& url, wstring& out, wstring& err) {
+    HINTERNET sess = winHttpSession(30000);
+    if (!sess) { err = L"WinHttpOpen"; return false; }
+    bool ok = false;
+    HINTERNET req = winHttpOpenRequest(sess, url);
+    if (!req) { err = L"WinHttpConnect"; WinHttpCloseHandle(sess); return false; }
+    const wchar_t* headers[] = { L"User-Agent: KDSFanLauncher/" KDS_APP_VERSION,
+                                L"Accept: application/vnd.github+json" };
+    for (auto h : headers) WinHttpAddRequestHeaders(req, h, (DWORD)-1, 0);
+    if (!WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0)) { err = L"WinHttpSendRequest"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    if (!WinHttpReceiveResponse(req, nullptr)) { err = L"WinHttpReceiveResponse"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    DWORD status = 0;
+    wchar_t statusBuf[32] = {};
+    DWORD statusSize = sizeof(statusBuf);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE, nullptr, statusBuf, &statusSize, nullptr)) { err = L"WinHttpQueryHeaders"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    status = (DWORD)wcstol(statusBuf, nullptr, 10);
+    if (status != 200) { err = L"HTTP " + std::to_wstring(status); WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    std::string raw;
+    char buf[8192];
+    DWORD read = 0;
+    while (WinHttpReadData(req, buf, sizeof(buf), &read)) {
+        if (read == 0) break;
+        raw.append(buf, read);
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen <= 0) { err = L"UTF8"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    out.resize((size_t)wlen);
+    MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &out[0], wlen);
+    ok = true;
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(sess);
+    return ok;
+}
+
+static UpdateInfo checkUpdateInfo() {
+    UpdateInfo info;
+    wstring json, err;
+    const wchar_t* url = L"https://api.github.com/repos/Andry33228/kds-fan-launcher/releases/latest";
+    if (!httpGetUtf8(url, json, err)) { info.offline = true; info.error = err; return info; }
+    size_t brace = json.find(L'{');
+    if (brace == wstring::npos) { info.error = L"JSON"; return info; }
+    size_t end = findJsonObjectEnd(json, brace);
+    wstring root = json.substr(brace, end - brace);
+    info.ok = true;
+    info.tag = jsonStringValue(root, L"tag_name");
+    info.version = info.tag;
+    if (!info.version.empty() && info.version[0] == L'v') info.version = info.version.substr(1);
+    info.releaseUrl = jsonStringValue(root, L"html_url");
+    wstring body = jsonStringValue(root, L"body");
+    if (body.size() > 4000) body = body.substr(0, 4000);
+    info.description = body;
+    wstring name, url2;
+    if (jsonFindAsset(json, L"KDSFanLauncher-Setup", name, url2) && name.size() > 4 &&
+        name.compare(name.size() - 4, 4, L".exe") == 0) {
+        info.assetName = name; info.assetUrl = url2; info.assetKind = L"exe";
+    } else if (jsonFindAsset(json, L"KDSFanLauncher-portable.zip", name, url2)) {
+        info.assetName = name; info.assetUrl = url2; info.assetKind = L"zip";
+    }
+    SemVer latest = parseSemver(info.tag), cur = parseSemver(KDS_APP_VERSION);
+    if (latest.valid && cur.valid) info.hasUpdate = compareSemver(info.tag, KDS_APP_VERSION) > 0;
+    if (info.tag.empty()) { info.error = L"tag_name"; info.ok = false; }
+    return info;
+}
+
+// ----------------------------- динамические API (XP/старые Windows) -----------------------------
+typedef BOOL (WINAPI* DwmSetWindowAttributeFn)(HWND, DWORD, const void*, DWORD);
+typedef HRESULT (WINAPI* SetWindowThemeFn)(HWND, LPCWSTR, LPCWSTR);
+typedef UINT (WINAPI* GetDpiForWindowFn)(HWND);
+
+static DwmSetWindowAttributeFn g_dwmSetAttr = nullptr;
+static SetWindowThemeFn g_setWindowTheme = nullptr;
+static GetDpiForWindowFn g_getDpiForWindow = nullptr;
+
+static bool ensureDwmSetAttr() {
+    if (g_dwmSetAttr) return true;
+    HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
+    if (!dwm) dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return false;
+    g_dwmSetAttr = (DwmSetWindowAttributeFn)GetProcAddress(dwm, "DwmSetWindowAttribute");
+    return g_dwmSetAttr != nullptr;
+}
+
+static bool ensureSetWindowTheme() {
+    if (g_setWindowTheme) return true;
+    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+    if (!ux) ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return false;
+    g_setWindowTheme = (SetWindowThemeFn)GetProcAddress(ux, "SetWindowTheme");
+    return g_setWindowTheme != nullptr;
+}
+
+static bool ensureGetDpiForWindow() {
+    if (g_getDpiForWindow) return true;
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    if (!u) u = LoadLibraryW(L"user32.dll");
+    if (!u) return false;
+    g_getDpiForWindow = (GetDpiForWindowFn)GetProcAddress(u, "GetDpiForWindow");
+    return g_getDpiForWindow != nullptr;
+}
+
+static void applyDwmDarkMode(HWND h, bool dark) {
+    if (!h || !ensureDwmSetAttr()) return;
+    BOOL v = dark ? TRUE : FALSE;
+    if (g_dwmSetAttr(h, 20, &v, sizeof(v)) != S_OK)
+        g_dwmSetAttr(h, 19, &v, sizeof(v));
+}
+
+static void setWindowThemeSafe(HWND h, const wchar_t* theme, const wchar_t* attr) {
+    if (!h || !ensureSetWindowTheme()) return;
+    g_setWindowTheme(h, theme, attr);
+}
+
+static UINT getWindowDpi(HWND h) {
+    if (h && ensureGetDpiForWindow()) {
+        UINT dpi = g_getDpiForWindow(h);
+        if (dpi > 0) return dpi;
+    }
+    HDC dc = GetDC(h);
+    if (!dc) dc = GetDC(nullptr);
+    UINT dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(h, dc);
+    return dpi ? dpi : 96;
+}
+
+// RTL_OSVERSIONINFOW из ntdll: надёжнее GetVersionEx на SP-контекстах
+struct KdsRtlOsVersionInfo {
+    ULONG dwOSVersionInfoSize;
+    ULONG dwMajorVersion;
+    ULONG dwMinorVersion;
+    ULONG dwBuildNumber;
+    ULONG dwPlatformId;
+    wchar_t CSDVersion[128];
+};
+
+static bool isWindowsXPOrOlder() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) ntdll = LoadLibraryW(L"ntdll.dll");
+    if (!ntdll) return false;
+    using Fn = LONG(WINAPI*)(KdsRtlOsVersionInfo*);
+    auto p = (Fn)GetProcAddress(ntdll, "RtlGetVersion");
+    if (!p) return false;
+    KdsRtlOsVersionInfo vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (p(&vi) != 0) return false;
+    return vi.dwMajorVersion < 6;
+}
+
+// ----------------------------- обновления: состояние -----------------------------
+enum : UINT { WM_APP_UPDATE_DONE = WM_APP + 200, WM_APP_DOWNLOAD_DONE = WM_APP + 201 };
+
+static UpdateInfo g_pendingUpdate;
+static UpdateInfo g_lastUpdate;
+static bool g_lastManual = false;
+static bool g_updateBusy = false;
+static bool g_downloadBusy = false;
+static bool g_appClosing = false;
+static struct { bool ok = false; wstring path, err; bool isExe = false; } g_downloadResult;
+static HWND g_updateDlg = nullptr;
+static HWND g_chkAutoUpdate = nullptr, g_btnCheckUpdate = nullptr;
+
+static void setUpdateButtonsEnabled(HWND dlg, bool on) {
+    if (!dlg) return;
+    EnableWindow(GetDlgItem(dlg, 1003), on && !g_pendingUpdate.assetUrl.empty());
+    EnableWindow(GetDlgItem(dlg, 1004), on);
+    EnableWindow(GetDlgItem(dlg, 1005), on);
+}
+
+static bool downloadToFile(const wstring& url, const wstring& path, wstring& err) {
+    HINTERNET sess = winHttpSession(120000);
+    if (!sess) { err = L"WinHttpOpen"; return false; }
+    bool ok = false;
+    HINTERNET req = winHttpOpenRequest(sess, url);
+    if (!req) { err = L"WinHttpConnect"; WinHttpCloseHandle(sess); return false; }
+    const wchar_t* headers[] = { L"User-Agent: KDSFanLauncher/" KDS_APP_VERSION,
+                                L"Accept: application/octet-stream" };
+    for (auto h : headers) WinHttpAddRequestHeaders(req, h, (DWORD)-1, 0);
+    if (!WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0)) { err = L"WinHttpSendRequest"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    if (!WinHttpReceiveResponse(req, nullptr)) { err = L"WinHttpReceiveResponse"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    DWORD status = 0;
+    wchar_t statusBuf[32] = {};
+    DWORD statusSize = sizeof(statusBuf);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE, nullptr, statusBuf, &statusSize, nullptr) || (wcstol(statusBuf, nullptr, 10) != 200 && wcstol(statusBuf, nullptr, 10) != 206)) {
+        status = (DWORD)wcstol(statusBuf, nullptr, 10);
+        err = L"HTTP " + std::to_wstring(status);
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) { err = L"файл не создаётся"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    char buf[64 * 1024];
+    DWORD read = 0;
+    while (WinHttpReadData(req, buf, sizeof(buf), &read)) {
+        if (read == 0) break;
+        out.write(buf, (std::streamsize)read);
+        if (!out) { err = L"ошибка записи"; break; }
+    }
+    out.close();
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(sess);
+    if (!out) { err = L"ошибка записи"; return false; }
+    ok = true;
+    return ok;
+}
+
+static bool verifyDownloaded(const wstring& path, bool isExe, wstring& err) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { err = L"не удалось открыть файл"; return false; }
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 100LL * 1024;
+    unsigned char hdr[2] = {};
+    DWORD read = 0;
+    if (ok) ReadFile(h, hdr, 2, &read, nullptr);
+    CloseHandle(h);
+    if (!ok) { err = L"файл слишком маленький (<100 КБ)"; return false; }
+    if (read != 2) { err = L"файл повреждён"; return false; }
+    if (isExe) {
+        if (!(hdr[0] == 'M' && hdr[1] == 'Z')) { err = L"файл не exe (нет MZ)"; return false; }
+    } else {
+        if (!(hdr[0] == 'P' && hdr[1] == 'K')) { err = L"файл не zip (нет PK)"; return false; }
+    }
+    return true;
+}
+
+static void updateCheckWorker(bool manual) {
+    g_lastUpdate = checkUpdateInfo();
+    g_lastManual = manual;
+    if (g_main && IsWindow(g_main) && !g_appClosing)
+        PostMessageW(g_main, WM_APP_UPDATE_DONE, manual ? 1 : 0, 0);
+}
+
+static void downloadWorker() {
+    wstring tmp;
+    {
+        wchar_t buf[32768];
+        DWORD n = GetTempPathW(32768, buf);
+        tmp = n ? buf : L"";
+        tmp += g_pendingUpdate.assetName;
+    }
+    wstring err;
+    bool ok = downloadToFile(g_pendingUpdate.assetUrl, tmp, err);
+    if (ok) ok = verifyDownloaded(tmp, g_pendingUpdate.assetKind == L"exe", err);
+    g_downloadResult.ok = ok;
+    g_downloadResult.path = tmp;
+    g_downloadResult.err = err;
+    g_downloadResult.isExe = g_pendingUpdate.assetKind == L"exe";
+    if (g_main && IsWindow(g_main) && !g_appClosing)
+        PostMessageW(g_main, WM_APP_DOWNLOAD_DONE, 0, 0);
+}
+
+static void startUpdateCheck(bool manual) {
+    if (g_updateBusy) return;
+    g_updateBusy = true;
+    if (g_btnCheckUpdate) { EnableWindow(g_btnCheckUpdate, FALSE); SetWindowTextW(g_btnCheckUpdate, L"Проверка…"); }
+    if (g_chkAutoUpdate) EnableWindow(g_chkAutoUpdate, FALSE);
+    std::thread(updateCheckWorker, manual).detach();
+}
+
+static void showUpdateDialog(HWND owner);
+INT_PTR CALLBACK UpdateDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp);
+
+static void showUpdateDialog(HWND owner) {
+    if (g_updateDlg && IsWindow(g_updateDlg)) {
+        SetForegroundWindow(g_updateDlg);
+        return;
+    }
+    g_updateDlg = CreateDialogParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1024), owner, UpdateDlgProc, (LPARAM)0);
+    if (!g_updateDlg) return;
+    ShowWindow(g_updateDlg, SW_SHOW);
+    UpdateWindow(g_updateDlg);
+}
+
+static void startUpdateDownload() {
+    if (g_downloadBusy || g_pendingUpdate.assetUrl.empty() || !g_updateDlg) return;
+    g_downloadBusy = true;
+    setUpdateButtonsEnabled(g_updateDlg, false);
+    SetWindowTextW(GetDlgItem(g_updateDlg, 1002), L"Загрузка… это может занять время.");
+    std::thread(downloadWorker).detach();
+}
+
+static void updateDoneUi() {
+    g_updateBusy = false;
+    if (g_btnCheckUpdate) { EnableWindow(g_btnCheckUpdate, TRUE); SetWindowTextW(g_btnCheckUpdate, L"Проверить обновления"); }
+    if (g_chkAutoUpdate) EnableWindow(g_chkAutoUpdate, TRUE);
+    UpdateInfo info = g_lastUpdate;
+    if (!info.ok || info.offline) {
+        if (g_lastManual) {
+            if (MessageBoxW(g_main, L"Не удалось проверить обновления (нет сети или старая версия Windows).\r\n\r\n"
+                                L"Открыть страницу релизов GitHub?",
+                            L"Обновления", MB_YESNO | MB_ICONQUESTION) == IDYES)
+                ShellExecuteW(g_main, L"open", L"https://github.com/Andry33228/kds-fan-launcher/releases/latest",
+                              nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return;
+    }
+    if (info.hasUpdate) {
+        g_pendingUpdate = info;
+        showUpdateDialog(g_main);
+    } else if (g_lastManual) {
+        MessageBoxW(g_main,
+                    (L"У вас последняя версия " + std::wstring(KDS_APP_VERSION) +
+                     L" (последняя: " + info.tag + L").").c_str(),
+                    L"Обновления", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+static void downloadDoneUi() {
+    g_downloadBusy = false;
+    if (!g_updateDlg || !IsWindow(g_updateDlg)) return;
+    if (g_downloadResult.ok) {
+        if (g_downloadResult.isExe) {
+            HINSTANCE r = ShellExecuteW(g_main, L"open", g_downloadResult.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if ((INT_PTR)r <= 32) {
+                SetWindowTextW(GetDlgItem(g_updateDlg, 1002), L"Не удалось запустить установщик.");
+                setUpdateButtonsEnabled(g_updateDlg, true);
+            } else {
+                SetWindowTextW(GetDlgItem(g_updateDlg, 1002), L"Установщик запущен. Лаунчер будет закрыт…");
+                PostMessageW(g_main, WM_CLOSE, 0, 0);
+            }
+        } else {
+            SetWindowTextW(GetDlgItem(g_updateDlg, 1002),
+                           (L"Готово: " + g_downloadResult.path + L"\r\n\r\nРаспакуйте ZIP и запустите KDSFanLauncher.exe.").c_str());
+            setUpdateButtonsEnabled(g_updateDlg, true);
+        }
+    } else {
+        SetWindowTextW(GetDlgItem(g_updateDlg, 1002),
+                       (L"Не удалось скачать:\r\n" + g_downloadResult.err + L"\r\n\r\nМожно открыть страницу релиза.").c_str());
+        setUpdateButtonsEnabled(g_updateDlg, true);
+    }
+}
+
+INT_PTR CALLBACK UpdateDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_INITDIALOG: {
+        g_updateDlg = dlg;
+        SetWindowTextW(GetDlgItem(dlg, 1001),
+                       (L"Новая версия: " + g_pendingUpdate.version + L"\r\nТекущая: " + KDS_APP_VERSION).c_str());
+        wstring desc = g_pendingUpdate.description;
+        if (desc.empty()) desc = L"Описание релиза не указано.";
+        SetWindowTextW(GetDlgItem(dlg, 1002), desc.c_str());
+        SetWindowTextW(GetDlgItem(dlg, 1003),
+                       g_pendingUpdate.assetKind == L"zip" ? L"Скачать portable ZIP" : L"Скачать установщик");
+        setUpdateButtonsEnabled(dlg, true);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 1003) { startUpdateDownload(); return TRUE; }
+        if (LOWORD(wp) == 1004) {
+            ShellExecuteW(dlg, L"open", g_pendingUpdate.releaseUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            EndDialog(dlg, IDOK);
+            return TRUE;
+        }
+        if (LOWORD(wp) == 1005) { EndDialog(dlg, IDCANCEL); return TRUE; }
+        break;
+    case WM_CLOSE:
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    case WM_DESTROY:
+        g_updateDlg = nullptr;
+        return 0;
+    }
+    return FALSE;
+}
 
 PROCESS_INFORMATION g_proc{};
 bool g_hasProc = false, g_playing = false;
@@ -372,6 +934,7 @@ void loadData() {
     g.saveSlot = std::clamp(iniGetInt(L"Settings", L"SaveSlot", 1), 1, 3);
     g.highDpi = iniGetInt(L"Settings", L"HighDpi", 0) != 0;
     g.soundsEnabled = iniGetInt(L"Settings", L"SoundsEnabled", 1) != 0;
+    g.autoUpdateCheck = iniGetInt(L"Settings", L"AutoUpdateCheck", 1) != 0;
     if (g.discordClientId.empty()) g.discordClientId = DISCORD_DEFAULT_CLIENT_ID;
     for (int i = 0; i < 14; i++) {
         int v = iniGetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), 0);
@@ -459,6 +1022,7 @@ void saveData() {
     iniSetInt(L"Settings", L"SaveSlot", g.saveSlot);
     iniSetInt(L"Settings", L"HighDpi", g.highDpi ? 1 : 0);
     iniSetInt(L"Settings", L"SoundsEnabled", g.soundsEnabled ? 1 : 0);
+    iniSetInt(L"Settings", L"AutoUpdateCheck", g.autoUpdateCheck ? 1 : 0);
     iniSetInt(L"Settings", L"PendingRollback", g_srPendingRollback ? 1 : 0);
     iniSet(L"Settings", L"ChallengeProfileDir", g_srChallengeProfileDir);
     for (int i = 0; i < 14; i++) iniSetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), g.epDone[i]);
@@ -930,7 +1494,7 @@ wstring applyResolutionFor(const Profile& p) {
         bool haveFile = fileExists(bundled);
         if (!haveRes && haveFile) { bsz = fileSizeOf(bundled); haveRes = bsz > 0; }
         wstring marker = exeDirPath + L"\\kds-ddraw-installed.txt";
-        if (haveRes) {
+        if (haveRes && !isWindowsXPOrOlder()) {
             if (g.noBorders) {
                 if (!fileExists(ddraw) || fileSizeOf(ddraw) != bsz) {
                     if (fileExists(ddraw)) backupOnce(ddraw, bakBase, L"ddraw.dll");
@@ -1552,9 +2116,65 @@ wstring scaleSpeedsInActorBlock(wstring doc, const wchar_t* actorName, double fa
 }
 bool parseZipEntries(const std::string& bytes, std::vector<ZipEntryInfo>& out);
 // ----------------------------- поиск loading.tga в сборке и .bnd -----------------------------
+// только имена экранов загрузки/меню: не тащим тысячи мелких спрайтов из .bnd
+static bool isLoadingTgaName(const wstring& name) {
+    wstring low = lower(name);
+    if (low.find(L"loading") != wstring::npos) return true;
+    if (low.find(L"load") != wstring::npos) return true;
+    if (low.find(L"menu") != wstring::npos) return true;
+    if (low.find(L"intro") != wstring::npos) return true;
+    if (low.find(L"boot") != wstring::npos) return true;
+    return false;
+}
+
+static int tgaListPriority(const wstring& name) {
+    wstring low = lower(name);
+    if (low.find(L"loading") != wstring::npos) return 0;
+    if (low.find(L"load") != wstring::npos) return 1;
+    if (low.find(L"menu") != wstring::npos) return 2;
+    return 3;
+}
+
+bool extractZipEntryData(const std::string& bytes, const ZipEntryInfo& e, std::string& outData);
+
 std::vector<TgaSource> findLoadingTgas(const Profile& p) {
     std::vector<TgaSource> out;
-    auto addBndEntries = [&](const wstring& bndPath) {
+    // декодируем/валидируем: битые или 0×0 записи в список не попадают
+    auto addValid = [&](TgaSource s, const std::string& packed, bool fromBnd, const ZipEntryInfo* e) {
+        TgaImage img;
+        bool ok = false;
+        if (fromBnd) {
+            std::string data;
+            ok = e && extractZipEntryData(packed, *e, data) && decodeTga(data, img);
+        } else {
+            ok = decodeTga(packed, img);
+        }
+        if (!ok || img.w <= 0 || img.h <= 0 || img.bpp <= 0) return;
+        s.w = img.w; s.h = img.h; s.bpp = img.bpp;
+        if (s.inner.empty()) s.inner = baseName(s.fullPath);
+        out.push_back(s);
+    };
+    // 1. data\ папка сборки (только экранные имена)
+    wstring dataDir = profileDataDir(p);
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((dataDir + L"\\*.tga").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            wstring name = fd.cFileName;
+            if (!isLoadingTgaName(name)) continue;
+            std::string bytes;
+            if (!readAllBytes(dataDir + L"\\" + name, bytes)) continue;
+            TgaSource s;
+            s.desc = L"папка data\\ → " + name;
+            s.fullPath = dataDir + L"\\" + name;
+            s.inner = name;
+            addValid(s, bytes, false, nullptr);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    // 2+. .bnd архивы сборки и установленных модов (распакованный байт → decodeTga)
+    auto addBnd = [&](const wstring& bndPath) {
         std::string bytes;
         if (!readAllBytes(bndPath, bytes)) return;
         std::vector<ZipEntryInfo> entries;
@@ -1562,44 +2182,29 @@ std::vector<TgaSource> findLoadingTgas(const Profile& p) {
         for (auto& e : entries) {
             wstring wname(e.name.begin(), e.name.end());
             wstring low = lower(wname);
-            if (low.size() >= 4 && low.compare(low.size() - 4, 4, L".tga") == 0) {
-                TgaSource s;
-                s.desc = L"внутри " + baseName(bndPath) + L" → " + wname;
-                s.fullPath = bndPath;
-                s.entryName = e.name;
-                s.fromBnd = true;
-                out.push_back(s);
-            }
+            if (low.size() < 4 || low.compare(low.size() - 4, 4, L".tga") != 0) continue;
+            if (!isLoadingTgaName(wname)) continue;
+            TgaSource s;
+            s.desc = L"внутри " + baseName(bndPath) + L" → " + wname;
+            s.fullPath = bndPath;
+            s.entryName = e.name;
+            s.fromBnd = true;
+            s.inner = wname;
+            addValid(s, bytes, true, &e);
         }
     };
-    // 1. data\ папка сборки
-    wstring dataDir = profileDataDir(p);
-    WIN32_FIND_DATAW fd{};
-    HANDLE hf = FindFirstFileW((dataDir + L"\\*.tga").c_str(), &fd);
-    if (hf != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            TgaSource s;
-            s.desc = L"папка data\\ → " + wstring(fd.cFileName);
-            s.fullPath = dataDir + L"\\" + wstring(fd.cFileName);
-            s.fromBnd = false;
-            out.push_back(s);
-        } while (FindNextFileW(hf, &fd));
-        FindClose(hf);
-    }
-    // 2. .bnd архивы сборки
-    for (auto* f : BND_FILES) {
-        addBndEntries(dataDir + L"\\" + f);
-    }
-    // 3. установленные .bnd-моды (packs)
+    for (auto* f : BND_FILES) addBnd(dataDir + L"\\" + f);
     for (auto& pk : g.packs) {
         if (pk.installedDir.empty()) continue;
         wstring modData = pk.installedDir + L"\\data";
         if (!isDir(modData)) modData = parentDir(pk.installedDir) + L"\\data";
-        for (auto* f : BND_FILES) {
-            addBndEntries(modData + L"\\" + f);
-        }
+        for (auto* f : BND_FILES) addBnd(modData + L"\\" + f);
     }
+    std::sort(out.begin(), out.end(), [](const TgaSource& a, const TgaSource& b) {
+        int pa = tgaListPriority(a.inner), pb = tgaListPriority(b.inner);
+        if (pa != pb) return pa < pb;
+        return a.inner < b.inner;
+    });
     return out;
 }
 
@@ -1747,10 +2352,43 @@ LRESULT CALLBACK TgaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mkButton(hwnd, L"Закрыть", 172, SC(44), 70, 30, 2003);
         // заголовок источника
         g_tgaDlg = hwnd;
-        tgaLoadCurrent();
+        if (!tgaLoadCurrent()) {
+            MessageBoxW(hwnd, L"Не удалось декодировать выбранный .tga.\r\nФайл может быть изменён или повреждён.",
+                        L"Превью loading.tga", MB_OK | MB_ICONWARNING);
+            DestroyWindow(hwnd);
+            return 0;
+        }
         InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
     }
+    case WM_CTLCOLORBTN: {
+        HDC hdc = (HDC)wp;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
+        return (LRESULT)(g.darkTheme ? g_brushDark : g_brushLight);
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_KEYDOWN:
+        if (wp == VK_TAB) {
+            HWND btns[4];
+            int n = 0;
+            for (HWND c = GetWindow(hwnd, GW_CHILD); c && n < 4; c = GetWindow(c, GW_HWNDNEXT)) {
+                wchar_t cls[32] = {};
+                GetClassNameW(c, cls, 32);
+                if (lstrcmpW(cls, L"Button") == 0 && IsWindowVisible(c)) btns[n++] = c;
+            }
+            if (n > 0) {
+                HWND focus = GetFocus();
+                int idx = -1;
+                for (int i = 0; i < n; i++) if (btns[i] == focus) idx = i;
+                int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
+                int next = (idx < 0) ? (dir > 0 ? 0 : n - 1) : (idx + dir + n) % n;
+                SetFocus(btns[next]);
+            }
+            return 0;
+        }
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -1763,7 +2401,10 @@ LRESULT CALLBACK TgaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HGDIOBJ of = f ? SelectObject(hdc, f) : nullptr;
         if (!g_tgaSources.empty()) {
             const auto& src = g_tgaSources[g_tgaIdx];
-            wstring infoLabel = baseName(src.fullPath) + L"  (" + std::to_wstring(g_tgaBmpW) + L"×" + std::to_wstring(g_tgaBmpH) + L", " + std::to_wstring(src.bpp) + L"bpp)  (" + std::to_wstring(g_tgaIdx + 1) + L"/" + std::to_wstring(g_tgaSources.size()) + L")";
+            wstring infoLabel = (src.inner.empty() ? baseName(src.fullPath) : src.inner) +
+                                L"  —  " + std::to_wstring(g_tgaBmpW) + L"×" + std::to_wstring(g_tgaBmpH) +
+                                L", " + std::to_wstring(src.bpp) + L"bpp  (" + std::to_wstring(g_tgaIdx + 1) +
+                                L"/" + std::to_wstring(g_tgaSources.size()) + L")";
             RECT tr{SC(12), SC(4), rc.right - SC(12), SC(36)};
             DrawTextW(hdc, infoLabel.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
@@ -1824,6 +2465,20 @@ LRESULT CALLBACK TgaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static wstring g_tgaLogPath;
+
+static bool writeUtf8File(const wstring& path, const wstring& text) {
+    int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return false;
+    std::string buf((size_t)len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &buf[0], len, nullptr, nullptr);
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
+    std::fclose(f);
+    return ok;
+}
+
 void showTgaPreview(HWND owner, const Profile& p) {
     if (isUnityProfile(p)) {
         MessageBoxW(owner, L"Unity-ремастер (Back From Hell):\r\n"
@@ -1838,6 +2493,20 @@ void showTgaPreview(HWND owner, const Profile& p) {
     }
     g_tgaSources = findLoadingTgas(p);
     g_tgaIdx = 0;
+    if (!g_tgaLogPath.empty()) {
+        wstring log = L"TGA sources: " + std::to_wstring(g_tgaSources.size()) + L"\n";
+        for (const auto& s : g_tgaSources)
+            log += s.inner + L" | " + std::to_wstring(s.w) + L"x" + std::to_wstring(s.h) +
+                   L" | " + std::to_wstring(s.bpp) + L"bpp | " + s.desc + L"\n";
+        writeUtf8File(g_tgaLogPath, log);
+    }
+    if (g_tgaSources.empty()) {
+        MessageBoxW(owner, L"В архивах .bnd и папке data не найдено ни одного валидного экрана загрузки.\r\n"
+                          L"Проверялись loading*.tga / load*.tga / menu*.tga / intro*.tga / boot*.tga;\r\n"
+                          L"битые записи и 0×0 кадры пропускались.",
+                    L"Превью loading.tga", MB_OK | MB_ICONWARNING);
+        return;
+    }
     WNDCLASSW wc{};
     wc.lpfnWndProc = TgaWndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -2289,7 +2958,16 @@ bool parseUserData(const Profile& p, std::vector<SaveLevel>& levels, wstring& us
         }
     }
     if (!looksXml(doc) || doc.find(L"<userdata") == wstring::npos) {
-        err = L"Не расшифровался: ни XOR 0x2F, ни перебор ключа, ни deflate не дали XML — у этой сборки свой формат сейва (Steam NFH1).";
+        wchar_t hex[96] = {};
+        int hn = 0;
+        for (size_t i = 0; i < bytes.size() && i < 16; i++)
+            hn += swprintf_s(hex + hn, 4, L"%02X ", (unsigned char)bytes[i]);
+        err = L"Не расшифровался: ни XOR 0x2F, ни перебор ключа, ни deflate не дали XML —\r\n"
+              L"у этой сборки свой формат сейва (Steam/GOG NFH1).\r\n\r\n"
+              L"Файл: " + usedPath + L"\r\n"
+              L"Размер: " + std::to_wstring(bytes.size()) + L" байт\r\n"
+              L"Первые 16 байт (hex): " + wstring(hex) + L"\r\n\r\n"
+              L"Пришлите этот файл (или его хэш/первые байты) для разбора формата.";
         return false;
     }
     size_t pos = 0;
@@ -3278,11 +3956,11 @@ void applyTheme(bool dark) {
     // вспомогательные окна (отчёт файлов, превью loading.tga) перекрашиваем тоже
     if (g_fcDlg) {
         SetClassLongPtrW(g_fcDlg, GCLP_HBRBACKGROUND, (LONG_PTR)(dark ? g_brushDark : g_brushLight));
-        InvalidateRect(g_fcDlg, nullptr, TRUE);
+        RedrawWindow(g_fcDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     if (g_tgaDlg) {
         SetClassLongPtrW(g_tgaDlg, GCLP_HBRBACKGROUND, (LONG_PTR)(dark ? g_brushDark : g_brushLight));
-        InvalidateRect(g_tgaDlg, nullptr, TRUE);
+        RedrawWindow(g_tgaDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 }
 
@@ -3382,29 +4060,81 @@ LRESULT CALLBACK CardSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UIN
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-// ----------------------------- тёмные чекбоксы (owner-draw через subclass) -----------------------------
+// ----------------------------- чекбоксы (owner-draw через subclass) -----------------------------
+struct ControlState { bool checked = false; bool pressed = false; bool hover = false; };
+static std::unordered_map<HWND, ControlState> g_controlState;
+
+static ControlState& ctrlState(HWND hwnd) {
+    auto it = g_controlState.find(hwnd);
+    if (it == g_controlState.end()) it = g_controlState.emplace(hwnd, ControlState{}).first;
+    return it->second;
+}
+
+static void dbgState(HWND hwnd, const wchar_t* msg) {
+    FILE* f = _wfopen(L"C:\\Users\\User\\AppData\\Local\\Temp\\kds-dbg.log", L"a");
+    if (f) {
+        ControlState& st = ctrlState(hwnd);
+        fwprintf(f, L"%s hwnd=%p checked=%u pressed=%u hover=%u\n", msg, (void*)hwnd, st.checked ? 1u : 0u, st.pressed ? 1u : 0u, st.hover ? 1u : 0u);
+        fclose(f);
+    }
+}
+
+static bool ctrlCursorInside(HWND hwnd) {
+    if (!IsWindowEnabled(hwnd)) return false;
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    POINT pt{}; GetCursorPos(&pt);
+    ScreenToClient(hwnd, &pt);
+    return PtInRect(&rc, pt);
+}
+
+static void ctrlClick(HWND hwnd) {
+    HWND parent = GetParent(hwnd);
+    if (parent) SendMessageW(parent, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(hwnd), BN_CLICKED), (LPARAM)hwnd);
+}
+
 void paintCheck(HWND hwnd, HDC hdc) {
     RECT rc{}; GetClientRect(hwnd, &rc);
-    bool inCard = controlInsideCard(hwnd);
-    HBRUSH bg = CreateSolidBrush(inCard ? COL_DARK_CARD : COL_DARK_PANEL);
-    FillRect(hdc, &rc, bg);
-    DeleteObject(bg);
-    bool checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const ControlState& st = ctrlState(hwnd);
+    bool checked = st.checked;
     bool disabled = !IsWindowEnabled(hwnd);
     bool focused = GetFocus() == hwnd;
+    bool hovered = st.hover && !disabled;
+    bool pressed = st.pressed && !disabled;
+    bool inCard = controlInsideCard(hwnd);
+
+    COLORREF bg, boxBg, border, checkCol, textCol;
+    if (g.darkTheme) {
+        bg = disabled ? RGB(42, 42, 48) : (inCard ? COL_DARK_CARD : COL_DARK_PANEL);
+        boxBg = disabled ? RGB(42, 42, 48) : RGB(48, 48, 56);
+        if (pressed) boxBg = RGB(40, 40, 48);
+        border = checked ? (disabled ? RGB(140, 100, 60) : COL_ACCENT)
+                 : focused ? RGB(245, 165, 70) : hovered ? RGB(150, 150, 165) : RGB(112, 112, 126);
+        checkCol = disabled ? RGB(140, 100, 60) : RGB(246, 148, 52);
+        textCol = disabled ? RGB(140, 140, 150) : COL_DARK_TEXT;
+    } else {
+        bg = disabled ? RGB(232, 224, 205) : (inCard ? COL_LIGHT_CARD : COL_LIGHT_PANEL);
+        boxBg = disabled ? RGB(232, 224, 205) : RGB(255, 255, 255);
+        if (pressed) boxBg = RGB(242, 232, 210);
+        border = checked ? (disabled ? RGB(180, 150, 110) : COL_ACCENT)
+                 : focused ? RGB(200, 120, 40) : hovered ? RGB(190, 175, 145) : RGB(176, 160, 130);
+        checkCol = disabled ? RGB(180, 150, 110) : RGB(204, 110, 26);
+        textCol = disabled ? RGB(150, 140, 120) : RGB(42, 33, 19);
+    }
+    HBRUSH bgBrush = CreateSolidBrush(bg);
+    FillRect(hdc, &rc, bgBrush);
+    DeleteObject(bgBrush);
     int sz = SC(15);
     int x = rc.left + SC(2);
     int y = rc.top + (rc.bottom - rc.top - sz) / 2;
-    HBRUSH boxBg = CreateSolidBrush(disabled ? RGB(42, 42, 48) : RGB(48, 48, 56));
-    HPEN boxPen = CreatePen(PS_SOLID, 1, checked ? (disabled ? RGB(140, 100, 60) : COL_ACCENT)
-                                           : focused ? RGB(245, 165, 70) : RGB(112, 112, 126));
-    HGDIOBJ oB = SelectObject(hdc, boxBg);
+    HBRUSH boxBrush = CreateSolidBrush(boxBg);
+    HPEN boxPen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ oB = SelectObject(hdc, boxBrush);
     HGDIOBJ oP = SelectObject(hdc, boxPen);
     RoundRect(hdc, x, y, x + sz, y + sz, SC(4), SC(4));
     SelectObject(hdc, oB); SelectObject(hdc, oP);
-    DeleteObject(boxBg); DeleteObject(boxPen);
+    DeleteObject(boxBrush); DeleteObject(boxPen);
     if (checked) {
-        HPEN ck = CreatePen(PS_SOLID, (std::max)(1, SC(2)), disabled ? RGB(140, 100, 60) : RGB(246, 148, 52));
+        HPEN ck = CreatePen(PS_SOLID, (std::max)(1, SC(2)), checkCol);
         HGDIOBJ oP2 = SelectObject(hdc, ck);
         int cy = y + sz / 2;
         POINT pts[3] = {
@@ -3420,112 +4150,253 @@ void paintCheck(HWND hwnd, HDC hdc) {
     GetWindowTextW(hwnd, buf, 512);
     HGDIOBJ oF = SelectObject(hdc, g_font);
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, disabled ? RGB(140, 140, 150) : COL_DARK_TEXT);
+    SetTextColor(hdc, textCol);
     RECT tr{rc.left + sz + SC(8), rc.top, rc.right, rc.bottom};
     DrawTextW(hdc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (oF) SelectObject(hdc, oF);
 }
+
 LRESULT CALLBACK CheckSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    if (!g.darkTheme) return DefSubclassProc(hwnd, msg, wp, lp);
-    if (msg == WM_ERASEBKGND) return 1;
-    if (msg == WM_PAINT) {
+    ControlState& st = ctrlState(hwnd);
+    switch (msg) {
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, CheckSubclassProc, 0xCE33);
+        g_controlState.erase(hwnd);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         paintCheck(hwnd, hdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
-    if (msg == WM_PRINTCLIENT) { paintCheck(hwnd, (HDC)wp); return 0; }
-    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE) {
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0; // не рисуем системную белую фокус-рамку поверх кастомного чекбокса
+    case WM_PRINTCLIENT:
+        paintCheck(hwnd, (HDC)wp);
+        return 0;
+    case BM_GETCHECK:
+        dbgState(hwnd, L"BM_GETCHECK");
+        return st.checked ? BST_CHECKED : BST_UNCHECKED;
+    case BM_SETCHECK: {
+        dbgState(hwnd, L"BM_SETCHECK before");
+        st.checked = (wp != BST_UNCHECKED);
+        dbgState(hwnd, L"BM_SETCHECK after");
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case BM_SETSTATE:
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        if (!IsWindowEnabled(hwnd)) return 0;
+        SetFocus(hwnd);
+        SetCapture(hwnd);
+        st.pressed = true;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (!st.hover) {
+            st.hover = true;
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        st.hover = false;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_LBUTTONUP: {
+        bool wasPressed = st.pressed;
+        st.pressed = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (wasPressed && ctrlCursorInside(hwnd)) {
+            st.checked = !st.checked;
+            InvalidateRect(hwnd, nullptr, TRUE);
+            ctrlClick(hwnd);
+        }
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        st.pressed = false;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_SPACE) {
+            if (!IsWindowEnabled(hwnd)) return 0;
+            st.pressed = true;
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+        break;
+    case WM_KEYUP:
+        if (wp == VK_SPACE) {
+            st.pressed = false;
+            if (GetFocus() == hwnd && IsWindowEnabled(hwnd)) {
+                st.checked = !st.checked;
+                InvalidateRect(hwnd, nullptr, TRUE);
+                ctrlClick(hwnd);
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_ENABLE:
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-// ----------------------------- тёмные кнопки (owner-draw через subclass) -----------------------------
-LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    bool accent = GetDlgCtrlID(hwnd) == ID_PLAY;
-    if (msg == WM_MOUSEMOVE && (g.darkTheme || accent)) {
-        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
-        TrackMouseEvent(&tme);
-        if (!GetPropW(hwnd, L"kdsHover")) {
-            SetPropW(hwnd, L"kdsHover", (HANDLE)1);
-            InvalidateRect(hwnd, nullptr, FALSE);
+// ----------------------------- кнопки (owner-draw через subclass, обе темы) -----------------------------
+void paintButton(HWND hwnd, HDC hdc, bool pressed, bool hover, bool accent) {
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    bool disabled = !IsWindowEnabled(hwnd);
+    bool focused = GetFocus() == hwnd;
+    COLORREF fill, border, textCol;
+    if (accent) {
+        fill = disabled ? RGB(122, 96, 68) : pressed ? RGB(176, 80, 14) : hover ? RGB(243, 134, 44) : RGB(224, 112, 26);
+        border = pressed ? RGB(138, 62, 10) : RGB(250, 160, 64);
+        textCol = disabled ? RGB(225, 215, 205) : RGB(255, 252, 244);
+    } else if (g.darkTheme) {
+        fill = disabled ? RGB(45, 45, 50) : pressed ? RGB(96, 76, 32) : hover ? RGB(60, 60, 70) : RGB(52, 52, 60);
+        border = focused ? RGB(232, 150, 54) : hover ? RGB(132, 122, 104) : RGB(96, 90, 82);
+        textCol = disabled ? RGB(145, 145, 150) : COL_DARK_TEXT;
+    } else {
+        fill = disabled ? RGB(232, 224, 205) : pressed ? RGB(232, 214, 176) : hover ? RGB(252, 246, 232) : COL_LIGHT_CARD;
+        border = focused ? RGB(200, 120, 40) : hover ? RGB(190, 175, 145) : RGB(214, 198, 166);
+        textCol = disabled ? RGB(150, 140, 120) : RGB(42, 33, 19);
+    }
+    int rad = SC(7);
+    HBRUSH fb = CreateSolidBrush(fill);
+    HPEN bp = CreatePen(PS_SOLID, (focused && !accent) ? 2 : 1, border);
+    HGDIOBJ oB = SelectObject(hdc, fb);
+    HGDIOBJ oP = SelectObject(hdc, bp);
+    RoundRect(hdc, rc.left, rc.top, rc.right - 1, rc.bottom - 1, rad, rad);
+    SelectObject(hdc, oB); SelectObject(hdc, oP);
+    DeleteObject(fb); DeleteObject(bp);
+    wchar_t buf[512] = {};
+    GetWindowTextW(hwnd, buf, 512);
+    HFONT f = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+    HGDIOBJ oF = f ? SelectObject(hdc, f) : nullptr;
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textCol);
+    bool showIcon = accent && g_neighborIcon && g_gdiplusToken;
+    if (showIcon) {
+        RECT calc{0, 0, rc.right, rc.bottom};
+        DrawTextW(hdc, buf, -1, &calc, DT_CALCRECT | DT_SINGLELINE);
+        int tw = calc.right - calc.left;
+        int isz = SC(22);
+        int total = isz + SC(6) + tw;
+        if (total > rc.right - SC(4)) {
+            showIcon = false;
+        } else {
+            int x0 = (rc.right - total) / 2;
+            int iy = (rc.bottom - isz) / 2;
+            {
+                Gdiplus::Graphics g(hdc);
+                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                Gdiplus::GraphicsPath clip;
+                clip.AddEllipse(x0, iy, isz, isz);
+                g.SetClip(&clip);
+                g.DrawImage(g_neighborIcon.get(), x0, iy, isz, isz);
+            }
+            RECT tre{x0 + isz + SC(6), rc.top, rc.right, rc.bottom};
+            DrawTextW(hdc, buf, -1, &tre, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
+    }
+    if (!showIcon)
+        DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (oF) SelectObject(hdc, oF);
+}
+
+LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    ControlState& st = ctrlState(hwnd);
+    bool accent = GetDlgCtrlID(hwnd) == ID_PLAY;
+    switch (msg) {
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, ButtonSubclassProc, 0xDA12);
+        g_controlState.erase(hwnd);
         return DefSubclassProc(hwnd, msg, wp, lp);
-    }
-    if (msg == WM_MOUSELEAVE && (g.darkTheme || accent)) {
-        RemovePropW(hwnd, L"kdsHover");
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return DefSubclassProc(hwnd, msg, wp, lp);
-    }
-    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
-        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
-        if (g.darkTheme || accent) InvalidateRect(hwnd, nullptr, FALSE);
-        return r;
-    }
-    if (msg == WM_PAINT && (g.darkTheme || accent)) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc{}; GetClientRect(hwnd, &rc);
-        bool pressed = (SendMessageW(hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0;
-        bool disabled = !IsWindowEnabled(hwnd);
-        bool focused = GetFocus() == hwnd;
-        bool hover = GetPropW(hwnd, L"kdsHover") != nullptr;
-        COLORREF fill, border, textCol;
-        if (accent) {
-            fill = disabled ? RGB(122, 96, 68) : pressed ? RGB(176, 80, 14) : hover ? RGB(243, 134, 44) : RGB(224, 112, 26);
-            border = pressed ? RGB(138, 62, 10) : RGB(250, 160, 64);
-            textCol = disabled ? RGB(225, 215, 205) : RGB(255, 252, 244);
-        } else {
-            fill = disabled ? RGB(45, 45, 50) : pressed ? RGB(96, 76, 32) : hover ? RGB(60, 60, 70) : RGB(52, 52, 60);
-            border = focused ? RGB(232, 150, 54) : hover ? RGB(132, 122, 104) : RGB(96, 90, 82);
-            textCol = disabled ? RGB(145, 145, 150) : COL_DARK_TEXT;
-        }
-        int rad = SC(7);
-        HBRUSH fb = CreateSolidBrush(fill);
-        HPEN bp = CreatePen(PS_SOLID, (focused && !accent) ? 2 : 1, border);
-        HGDIOBJ oB = SelectObject(hdc, fb);
-        HGDIOBJ oP = SelectObject(hdc, bp);
-        RoundRect(hdc, rc.left, rc.top, rc.right - 1, rc.bottom - 1, rad, rad);
-        SelectObject(hdc, oB); SelectObject(hdc, oP);
-        DeleteObject(fb); DeleteObject(bp);
-        wchar_t buf[512] = {};
-        GetWindowTextW(hwnd, buf, 512);
-        HFONT f = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
-        HGDIOBJ oF = f ? SelectObject(hdc, f) : nullptr;
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, textCol);
-        bool showIcon = accent && g_neighborIcon && g_gdiplusToken;
-        if (showIcon) {
-            RECT calc{0, 0, rc.right, rc.bottom};
-            DrawTextW(hdc, buf, -1, &calc, DT_CALCRECT | DT_SINGLELINE);
-            int tw = calc.right - calc.left;
-            int isz = SC(22);
-            int total = isz + SC(6) + tw;
-            if (total > rc.right - SC(4)) {
-                showIcon = false;
-            } else {
-                int x0 = (rc.right - total) / 2;
-                int iy = (rc.bottom - isz) / 2;
-                {
-                    Gdiplus::Graphics g(hdc);
-                    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-                    Gdiplus::GraphicsPath clip;
-                    clip.AddEllipse(x0, iy, isz, isz);
-                    g.SetClip(&clip);
-                    g.DrawImage(g_neighborIcon.get(), x0, iy, isz, isz);
-                }
-                RECT tre{x0 + isz + SC(6), rc.top, rc.right, rc.bottom};
-                DrawTextW(hdc, buf, -1, &tre, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            }
-        }
-        if (!showIcon)
-            DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (oF) SelectObject(hdc, oF);
+        paintButton(hwnd, hdc, st.pressed, st.hover, accent);
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT:
+        paintButton(hwnd, (HDC)wp, st.pressed, st.hover, accent);
+        return 0;
+    case BM_SETSTATE:
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        if (!IsWindowEnabled(hwnd)) return 0;
+        SetFocus(hwnd);
+        SetCapture(hwnd);
+        st.pressed = true;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (!st.hover) {
+            st.hover = true;
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        st.hover = false;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_LBUTTONUP: {
+        bool wasPressed = st.pressed;
+        st.pressed = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (wasPressed && ctrlCursorInside(hwnd) && IsWindowEnabled(hwnd)) ctrlClick(hwnd);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        st.pressed = false;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_SPACE || wp == VK_RETURN) {
+            if (!IsWindowEnabled(hwnd)) return 0;
+            st.pressed = true;
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+        break;
+    case WM_KEYUP:
+        if (wp == VK_SPACE || wp == VK_RETURN) {
+            st.pressed = false;
+            if (GetFocus() == hwnd && IsWindowEnabled(hwnd)) ctrlClick(hwnd);
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_ENABLE:
+        InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
@@ -4631,28 +5502,31 @@ void createSettingsPage(HWND p) {
     g_goStatus = mkStatic(p, L"", 432, 276, 284, 40);
     mkButton(p, L"Убить game.exe", 244, 276, 180, 22, ID_GO_KILL);
 
-    mk(p, L"BUTTON", L"О программе", 12, 310, 824, 96, 0, WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
+    mk(p, L"BUTTON", L"О программе", 12, 310, 824, 80, 0, WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
     mkStatic(p,
              L"Fan Launcher в стиле лаунчера Heroes 3 HD — но для «Как достать соседа» и её модов.\r\n"
-             L"• ddraw.dll вшит в exe; .bnd-моды — с бэкапом в backups\\, сейвы читаются во вкладке «Эпизоды».\r\n"
-             L"• Discord: введи Client ID своего приложения с Портала разработчика и залей иконку\r\n"
-             L"  домика в Rich Presence → Art Assets строго как `house`.\r\n"
+             L"• ddraw.dll вшит в exe; .bnd-моды — с бэкапом в папке backups, сейвы читаются во вкладке «Эпизоды».\r\n"
+             L"• Discord: Client ID приложения и иконка `house` в Rich Presence → Art Assets.\r\n"
              L"Фанатский проект, не аффилирован с JoWooD / THQ Nordic / HandyGames.",
-             24, 334, 800, 72);
-    g_chkDark = mk(p, L"BUTTON", L"Тёмная тема оформления", 12, 414, 300, 22, ID_SET_DARK,
+             24, 320, 800, 64);
+    g_chkDark = mk(p, L"BUTTON", L"Тёмная тема оформления", 12, 394, 300, 22, ID_SET_DARK,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDark, BM_SETCHECK, g.darkTheme ? BST_CHECKED : BST_UNCHECKED, 0);
-    mkStatic(p, L"тёмный заголовок окна (DWM, Win10/11)", 320, 416, 400, 20);
-    g_chkDiscord = mk(p, L"BUTTON", L"Discord Rich Presence (статус в Дискорде)", 12, 438, 420, 22, ID_SET_DISCORD,
+    mkStatic(p, L"тёмный заголовок окна (DWM, Win10/11)", 320, 396, 400, 20);
+    g_chkDiscord = mk(p, L"BUTTON", L"Discord Rich Presence (статус в Дискорде)", 12, 418, 420, 22, ID_SET_DISCORD,
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDiscord, BM_SETCHECK, g.discordEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_chkSounds = mk(p, L"BUTTON", L"Звуки лаунчера", 440, 438, 200, 22, ID_SET_SOUNDS,
+    g_chkSounds = mk(p, L"BUTTON", L"Звуки лаунчера", 440, 418, 200, 22, ID_SET_SOUNDS,
                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkSounds, BM_SETCHECK, g.soundsEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    mkStatic(p, L"Discord Client ID:", 12, 464, 110, 20);
-    g_discordIdEdit = mk(p, L"EDIT", g.discordClientId.c_str(), 126, 462, 300, 24, ID_SET_DISCORDID,
+    mkStatic(p, L"Discord Client ID:", 12, 440, 110, 20);
+    g_discordIdEdit = mk(p, L"EDIT", g.discordClientId.c_str(), 126, 438, 300, 24, ID_SET_DISCORDID,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL);
-    mkStatic(p, L"discord.com/developers/applications", 434, 464, 390, 20);
+    mkStatic(p, L"discord.com/developers/applications", 434, 440, 390, 20);
+    g_chkAutoUpdate = mk(p, L"BUTTON", L"Проверять обновления при запуске", 12, 462, 430, 22, ID_SET_AUTO_UPDATE,
+                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    SendMessageW(g_chkAutoUpdate, BM_SETCHECK, g.autoUpdateCheck ? BST_CHECKED : BST_UNCHECKED, 0);
+    g_btnCheckUpdate = mkButton(p, L"Проверить обновления", 448, 458, 376, 26, ID_CHECK_UPDATE);
 }
 
 // ----------------------------- subclass панелей -----------------------------
@@ -4822,6 +5696,16 @@ void drawBanner(HDC hdc, const RECT& rc) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_APP + 1) { refreshAllLists(); return 0; } // отложенное обновление после переименования в списке
     switch (msg) {
+    case WM_APP_UPDATE_DONE: updateDoneUi(); return 0;
+    case WM_APP_DOWNLOAD_DONE: downloadDoneUi(); return 0;
+    case WM_DPICHANGED: {
+        g_dpiScale = (float)LOWORD(wp) / 96.0f;
+        RECT* pr = (RECT*)lp;
+        SetWindowPos(hwnd, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        applyTheme(g.darkTheme);
+        return 0;
+    }
     case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wp;
         SetBkMode(hdc, TRANSPARENT);
@@ -5118,6 +6002,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (code == BN_CLICKED && id == ID_SET_SOUNDS) {
             g.soundsEnabled = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
             saveData();
+            return 0;
+        }
+        if (code == BN_CLICKED && id == ID_SET_AUTO_UPDATE) {
+            g.autoUpdateCheck = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            saveData();
+            return 0;
+        }
+        if (code == BN_CLICKED && id == ID_CHECK_UPDATE) {
+            startUpdateCheck(true);
             return 0;
         }
         if (code == BN_CLICKED && id == ID_OPT_COMPAT) {
@@ -5915,6 +6808,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        g_appClosing = true;
         if (g_hasProc) { TerminateProcess(g_proc.hProcess, 0); g_hasProc = false; }
         if (g_overlay) { DestroyWindow(g_overlay); g_overlay = nullptr; }
         PostQuitMessage(0);
@@ -5923,24 +6817,223 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// ----------------------------- самотест (--selftest) -----------------------------
+static int g_selftestFailures = 0;
+
+static void selftestLog(const wstring& line) {
+    wchar_t tmp[MAX_PATH] = {};
+    DWORD n = GetTempPathW(MAX_PATH, tmp);
+    wstring tmpPath = n ? wstring(tmp) : wstring();
+    wstring path = tmpPath + L"kds-selftest.log";
+    std::ofstream f(path, std::ios::app);
+    if (!f) return;
+    int len = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return;
+    std::string utf8((size_t)len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(), &utf8[0], len, nullptr, nullptr);
+    f << utf8 << "\n";
+}
+
+static void selftestCheck(const wchar_t* name, bool ok) {
+    if (!ok) g_selftestFailures++;
+    selftestLog(ok ? L"PASS " : L"FAIL ");
+    selftestLog(name);
+}
+
+static int runSelfTest() {
+    selftestLog(L"== KDS Fan Launcher selftest ==");
+    SemVer v = parseSemver(L"v1.10.0");
+    selftestCheck(L"parse v1.10.0 -> 1.10.0", v.valid && v.major == 1 && v.minor == 10 && v.patch == 0);
+    selftestCheck(L"compare v1.0.0 < v1.1.0", compareSemver(L"v1.0.0", L"v1.1.0") < 0);
+    selftestCheck(L"compare v1.2.0 < v1.10.0", compareSemver(L"v1.2.0", L"v1.10.0") < 0);
+    selftestCheck(L"compare 1.0.0 == v1.0.0", compareSemver(L"1.0.0", L"v1.0.0") == 0);
+    selftestCheck(L"invalid semver rejected", !parseSemver(L"1.0").valid);
+
+    wstring sample = L"{\"tag_name\":\"v1.2.0\",\"html_url\":\"https://example/rel\",\"body\":\"line1\\nline2 \\\"q\\\"\",\"assets\":[{\"name\":\"KDSFanLauncher-portable.zip\",\"browser_download_url\":\"https://zip\"},{\"name\":\"KDSFanLauncher-Setup-1.2.0.exe\",\"browser_download_url\":\"https://exe\"}]}";
+    wstring an, au;
+    bool found = jsonFindAsset(sample, L"KDSFanLauncher-Setup", an, au);
+    selftestCheck(L"jsonFindAsset picks setup.exe", found && an == L"KDSFanLauncher-Setup-1.2.0.exe" && au == L"https://exe");
+    selftestCheck(L"jsonStringValue unescape", jsonStringValue(L"{\"body\":\"a\\nb\\\"c\\u0041\"}", L"body") == L"a\nb\"cA");
+
+    auto makeTga = [](int w, int h, int bpp) {
+        std::string t;
+        auto p8 = [&](unsigned char v) { t.push_back((char)v); };
+        auto p16 = [&](unsigned short v) { p8((unsigned char)(v & 0xFF)); p8((unsigned char)(v >> 8)); };
+        p8(0); p8(0); p8(2);                 // idLength, colorMapType, imageType=2 (uncompressed true-color)
+        for (int i = 0; i < 5; i++) p8(0);   // colorMapSpec
+        p16(0); p16(0);                      // xOrigin, yOrigin
+        p16((unsigned short)w); p16((unsigned short)h);
+        p8((unsigned char)bpp); p8(0);       // pixelDepth, imageDescriptor
+        for (int i = 0; i < w * h * (bpp / 8); i++) p8((unsigned char)(i * 13 + 7));
+        return t;
+    };
+    std::string tbytes = makeTga(2, 2, 24);
+    TgaImage ti;
+    selftestCheck(L"decodeTga 2x2 24bpp", decodeTga(tbytes, ti) && ti.w == 2 && ti.h == 2 && ti.bpp == 24);
+    selftestCheck(L"isLoadingTgaName loading", isLoadingTgaName(L"data\\loading.tga"));
+    selftestCheck(L"isLoadingTgaName sprite rejected", !isLoadingTgaName(L"sprites\\hit_01.png"));
+    selftestCheck(L"tgaListPriority loading<menu", tgaListPriority(L"loading.tga") < tgaListPriority(L"menu.png"));
+
+    // findLoadingTgas: фильтр по имени + валидация декода (0x0/битые выбрасываются)
+    {
+        wchar_t tmpBuf[MAX_PATH]{};
+        DWORD tmpLen = GetTempPathW(MAX_PATH, tmpBuf);
+        wstring tmp = wstring(tmpBuf, tmpLen) + L"kds-tga-synth\\";
+        DeleteFileW((tmp + L"data\\gfxdata.bnd").c_str());
+        CreateDirectoryW(tmp.c_str(), nullptr);
+        CreateDirectoryW((tmp + L"data").c_str(), nullptr);
+        std::string zip;
+        std::vector<ZipOutEntry> entries;
+        entries.push_back({"data/loading.tga", makeTga(2, 2, 24)});
+        entries.push_back({"data/menu.tga", makeTga(3, 2, 32)});
+        entries.push_back({"sprites/hit_01.tga", makeTga(4, 4, 24)});        // не экран загрузки
+        entries.push_back({"data/loading_broken.tga", makeTga(0, 0, 24)});   // 0x0 — битый
+        buildZipStore(entries, zip);
+        HANDLE hf = CreateFileW((tmp + L"data\\gfxdata.bnd").c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool wrote = false;
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wroteBytes = 0;
+            wrote = WriteFile(hf, zip.data(), (DWORD)zip.size(), &wroteBytes, nullptr) != 0 && wroteBytes == zip.size();
+            CloseHandle(hf);
+        }
+        selftestCheck(L"synthetic .bnd written", wrote);
+        Profile synth{ L"synth", tmp, L"", RES_AUTO, 1 };
+        std::vector<TgaSource> srcs = findLoadingTgas(synth);
+        bool hasLoading = false, hasMenu = false, bad = false;
+        for (auto& s : srcs) {
+            if (s.inner.find(L"loading.tga") != wstring::npos && s.inner.find(L"broken") == wstring::npos)
+                hasLoading = s.w == 2 && s.h == 2 && s.bpp == 24;
+            if (s.inner.find(L"menu.tga") != wstring::npos) hasMenu = s.w == 3 && s.h == 2 && s.bpp == 32;
+            if (s.inner.find(L"hit_01") != wstring::npos || s.inner.find(L"broken") != wstring::npos) bad = true;
+        }
+        selftestCheck(L"findLoadingTgas picks valid loading/menu only",
+                      srcs.size() == 2 && hasLoading && hasMenu && !bad);
+        DeleteFileW((tmp + L"data\\gfxdata.bnd").c_str());
+        RemoveDirectory((tmp + L"data").c_str());
+        RemoveDirectory(tmp.c_str());
+    }
+
+    // геометрия: кнопка «Играть»/панели влезают в client 888x678 на 100/125/150%
+    for (float dpi : {100.0f, 125.0f, 150.0f}) {
+        float oldDpi = g_dpiScale;
+        g_dpiScale = dpi / 96.0f;
+        int clientW = SC(888), clientH = SC(678);
+        int playRight = SC(700 + 136);
+        int panelRight = SC(8 + 856);
+        int panelBottom = SC(136 + 486);
+        wstring name = L"layout fits client @" + std::to_wstring((int)dpi) + L"%";
+        selftestCheck(name.c_str(), playRight + SC(16) <= clientW && panelRight <= clientW && panelBottom <= clientH);
+        g_dpiScale = oldDpi;
+    }
+    {
+        RECT wr{0, 0, SC(888), SC(678)};
+        AdjustWindowRectEx(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+        selftestCheck(L"window rect >= client 888x678",
+                      (wr.right - wr.left) >= SC(888) && (wr.bottom - wr.top) >= SC(678));
+    }
+
+    UpdateInfo info = checkUpdateInfo();
+    if (info.ok && !info.offline) {
+        selftestLog(L"LIVE github: ok tag=" + info.tag + L" hasUpdate=" + (info.hasUpdate ? L"yes" : L"no") + L" asset=" + info.assetName + L" url=" + info.releaseUrl);
+        selftestCheck(L"live tag parsed", !info.tag.empty());
+        if (info.assetName.empty()) selftestLog(L"WARN: no KDSFanLauncher asset in latest release (may not exist yet)");
+    } else {
+        selftestLog(L"SKIP live github (offline/error): " + info.error);
+    }
+
+    if (g_selftestFailures == 0) selftestLog(L"NO FAILURES");
+    else selftestLog(L"FAILURES: " + std::to_wstring(g_selftestFailures));
+    return g_selftestFailures;
+}
+
+// ----------------------------- тестовый режим TgaPreview (read-only, --tga-test <dir>) -----------------------------
+static void runTgaTest(const wchar_t* arg) {
+    wstring dir = arg ? arg : L"";
+    while (!dir.empty() && (dir[0] == L' ' || dir[0] == L'"')) dir.erase(0, 1);
+    while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'"')) dir.pop_back();
+    if (dir.empty()) { wprintf(L"usage: KDSFanLauncher.exe --tga-test <gameDir|dataDir>\n"); return; }
+    wstring root = dir;
+    if (!isDir(dir + L"\\data") && (fileExists(dir + L"\\gfxdata.bnd") || fileExists(dir + L"\\gamedata.bnd")))
+        root = parentDir(dir); // передали папку data
+    g.darkTheme = true;
+    HDC dc = GetDC(nullptr);
+    UINT sysDpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(nullptr, dc);
+    g_dpiScale = sysDpi > 0 ? (float)sysDpi / 96.0f : 1.0f;
+    g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    g_fontBold = CreateFontW(-SC(16), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_brushLight = CreateSolidBrush(COL_LIGHT_PANEL);
+    g_brushDark = CreateSolidBrush(COL_DARK_PANEL);
+    g_brushDarkEdit = CreateSolidBrush(COL_DARK_EDIT);
+    g_brushCardDark = CreateSolidBrush(COL_DARK_CARD);
+    g_brushCardLight = CreateSolidBrush(COL_LIGHT_CARD);
+    g_panelBrush = g_brushDark;
+    wchar_t tmpBuf[MAX_PATH]{};
+    DWORD tmpLen = GetTempPathW(MAX_PATH, tmpBuf);
+    g_tgaLogPath = wstring(tmpBuf, tmpLen) + L"kds-tga-test.log";
+    DeleteFileW(g_tgaLogPath.c_str());
+    Profile p{ L"TGA TEST", root, L"", RES_AUTO, 1 };
+    std::vector<TgaSource> pre = findLoadingTgas(p);
+    if (pre.empty()) {
+        if (!g_tgaLogPath.empty()) {
+            wstring log = L"TGA sources: 0\n(no valid loading*.tga / load*.tga / menu*.tga / intro*.tga / boot*.tga)\n";
+            writeUtf8File(g_tgaLogPath, log);
+        }
+        wprintf(L"TGA: no valid loading screens. Log: %s\n", g_tgaLogPath.c_str());
+        return;
+    }
+    showTgaPreview(nullptr, p);
+    if (!g_tgaDlg) {
+        wprintf(L"TGA: window not created. Log: %s\n", g_tgaLogPath.c_str());
+        return;
+    }
+    RECT rc{};
+    GetWindowRect(g_tgaDlg, &rc);
+    SetWindowPos(g_tgaDlg, nullptr, 80, 80, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_SHOWWINDOW);
+    for (;;) {
+        if (!g_tgaDlg) break;
+        MSG msg{};
+        int r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0) break;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
 // ----------------------------- точка входа -----------------------------
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    {   // DPI awareness до создания окон: иначе Windows виртуализирует нас на 125–150% скейле
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
+    {   // DPI awareness — первая строка wWinMain, до любых окон, шрифтов и чтения DPI
         HMODULE u = GetModuleHandleW(L"user32.dll");
         if (u) {
             using Fn = BOOL(WINAPI*)(HANDLE);
             if (auto pfn = (Fn)GetProcAddress(u, "SetProcessDpiAwarenessContext"))
                 pfn((HANDLE)(LONG_PTR)-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-            UINT dpi = 96;
+        }
+    }
+    if (wcsstr(lpCmdLine, L"--selftest")) {
+        int f = runSelfTest();
+        return f == 0 ? 0 : 2;
+    }
+    if (wcsstr(lpCmdLine, L"--tga-test")) {
+        runTgaTest(wcsstr(lpCmdLine, L"--tga-test") + 10);
+        return 0;
+    }
+    UINT dpi = 96;
+    {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        if (u) {
             using FnD = UINT(WINAPI*)();
             if (auto pf2 = (FnD)GetProcAddress(u, "GetDpiForSystem")) dpi = pf2();
             if (dpi == 96) {
                 HDC dc = GetDC(nullptr);
                 if (dc) { dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(nullptr, dc); }
             }
-            if (dpi > 0) g_dpiScale = (float)dpi / 96.0f;
         }
     }
+    if (dpi > 0) g_dpiScale = (float)dpi / 96.0f;
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     (void)comHr;
 
@@ -6025,9 +7118,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.hIconSm = wc.hIcon;
     if (!RegisterClassExW(&wc)) return 1;
 
+    DWORD mainStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT winRect{0, 0, SC(888), SC(678)}; // нужен именно client 888x678 — иначе при DPI 125/150% края обрезаются
+    // AdjustWindowRectExForDpi (с фолбэком на AdjustWindowRectEx) — клиент 888x678 при любом DPI
+    {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        typedef BOOL (WINAPI* AWRE4DpiFn)(RECT*, DWORD, BOOL, DWORD, UINT);
+        if (u) {
+            if (auto pfn = (AWRE4DpiFn)GetProcAddress(u, "AdjustWindowRectExForDpi")) {
+                pfn(&winRect, mainStyle, FALSE, 0, dpi);
+            } else {
+                AdjustWindowRectEx(&winRect, mainStyle, FALSE, 0);
+            }
+        } else {
+            AdjustWindowRectEx(&winRect, mainStyle, FALSE, 0);
+        }
+    }
     HWND hwnd = CreateWindowExW(0, MAIN_CLASS, L"Как достать соседа — Fan Launcher",
-                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                                CW_USEDEFAULT, CW_USEDEFAULT, SC(888), SC(678),
+                                mainStyle,
+                                CW_USEDEFAULT, CW_USEDEFAULT,
+                                winRect.right - winRect.left, winRect.bottom - winRect.top,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
     g_main = hwnd;
@@ -6093,6 +7203,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     showPage(0);
+    if (g.autoUpdateCheck) startUpdateCheck(false); // тихая проверка при запуске
     offerPendingRollback(); // мутатор челленджа, оставшийся от прошлого забега
 
     MSG msg{};

@@ -1,4 +1,39 @@
+; KDS Fan Launcher — ресурсы и версия.
+; ВНИМАНИЕ: rc.exe НЕ раскрывает строковые макросы в VERSIONINFO,
+; поэтому числа/строки версии продублированы здесь и должны совпадать
+; с #define KDS_APP_VERSION L"1.0.1" в main.cpp (бамп вместе с релизом).
+#include <windows.h>
+
 1 ICON "app.ico"
 201 RCDATA "wrappers\\ddraw.dll"
 301 RCDATA "assets\\banner_bg.jpg"
 302 RCDATA "assets\\logo.png"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,1,0
+ PRODUCTVERSION 1,0,1,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x00000000L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x00L
+ BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+   BLOCK "040904B0"
+   BEGIN
+    VALUE "FileVersion", "1.0.1.0"
+    VALUE "ProductVersion", "1.0.1"
+    VALUE "FileDescription", "KDS Fan Launcher"
+    VALUE "ProductName", "KDS Fan Launcher"
+    VALUE "CompanyName", "Andry33228"
+    VALUE "LegalCopyright", "(c) 2026 Andry33228"
+    VALUE "OriginalFilename", "KDSFanLauncher.exe"
+    VALUE "InternalName", "KDSFanLauncher"
+   END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+   VALUE "Translation", 0x409, 1200
+  END
+ END
