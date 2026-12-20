@@ -1,0 +1,23 @@
+# ---- сборка / артефакты компилятора ----
+*.obj
+*.o
+*.res
+*.exe
+build.log
+
+# ---- локальные данные и логи ----
+launcher.ini
+speedrun-pb.ini
+launcher-sessions.log
+backups/
+*.log
+
+# ---- тесты / релиз ----
+_test/
+dist/
+
+# ---- локальные/личные файлы (на диске оставляем, в git не идём) ----
+page_bg_raw.png
+kds-launcher-data.json
+preview_*.png
+wrappers/ddraw.dll

@@ -1,0 +1,4 @@
+1 ICON "app.ico"
+201 RCDATA "wrappers\\ddraw.dll"
+301 RCDATA "assets\\banner_bg.jpg"
+302 RCDATA "assets\\logo.png"
