@@ -51,7 +51,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.2"
+#define KDS_APP_VERSION L"1.0.3"
 
 using std::wstring;
 using std::vector;
@@ -182,8 +182,10 @@ HWND g_saveInfo = nullptr, g_modInfo = nullptr;
 HWND g_goLogLogic = nullptr, g_goLogPaint = nullptr, g_goLogSound = nullptr;
 HWND g_slotCombo = nullptr, g_chkSpeedrun = nullptr, g_overlay = nullptr, g_chkProfOriginal = nullptr;
 int g_ovPrefX = 0, g_ovPrefY = 0, g_ovLastScreenW = 0, g_ovLastScreenH = 0;
+HFONT g_ovFontTimer = nullptr, g_ovFontSmall = nullptr; // шрифты компактной плашки оверлея
 HWND g_mutSpeedCombo = nullptr, g_mutAngryCombo = nullptr, g_mutApplyBtn = nullptr, g_mutRollbackBtn = nullptr;
 HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr, g_chkDeveloper = nullptr;
+HWND g_verLabel = nullptr; // «Версия x.y.z» в правом нижнем углу вкладки «Настройки»
 bool g_srRunning = false, g_srPaused = false;
 ULONGLONG g_srStartTick = 0, g_srAccumMs = 0;
 long long g_srPBms = 0;
@@ -415,8 +417,43 @@ struct UpdateInfo {
     wstring error;
 };
 
+// Человекочитаемая причина сбоя WinHTTP: код GetLastError(), подсказка и системный текст.
+static wstring winHttpErrorText(const wchar_t* api, DWORD code) {
+    const wchar_t* hint = L"";
+    switch (code) {
+    case ERROR_WINHTTP_CANNOT_CONNECT: hint = L"не удалось подключиться к серверу"; break;
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED: hint = L"не удалось разрешить имя (DNS)"; break;
+    case ERROR_WINHTTP_SECURE_FAILURE: hint = L"ошибка SSL/TLS"; break;
+    case ERROR_WINHTTP_SECURE_CHANNEL_ERROR: hint = L"ошибка защищённого канала (SSL/TLS)"; break;
+    case ERROR_WINHTTP_TIMEOUT: hint = L"таймаут"; break;
+    case ERROR_WINHTTP_CONNECTION_ERROR: hint = L"ошибка соединения"; break;
+    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: hint = L"некорректный ответ сервера"; break;
+    default: break;
+    }
+    wchar_t sys[512] = {};
+    DWORD n = 0;
+    HMODULE wh = GetModuleHandleW(L"winhttp.dll");
+    if (wh)
+        n = FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, wh, code,
+                           MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), sys, (DWORD)(sizeof(sys) / sizeof(sys[0])), nullptr);
+    if (n == 0)
+        n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code,
+                           MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), sys, (DWORD)(sizeof(sys) / sizeof(sys[0])), nullptr);
+    while (n > 0 && (sys[n - 1] == L'\r' || sys[n - 1] == L'\n' || sys[n - 1] == L' ' || sys[n - 1] == L'.')) sys[--n] = 0;
+    wstring s = api;
+    s += L": ошибка WinHTTP " + std::to_wstring(code);
+    if (*hint) { s += L" — "; s += hint; }
+    if (n > 0) { s += L" ("; s += sys; s += L")"; }
+    return s;
+}
+
 static HINTERNET winHttpSession(DWORD timeoutMs) {
-    HINTERNET s = WinHttpOpen(L"KDSFanLauncher/" KDS_APP_VERSION, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, 0, 0);
+    // Автоматический прокси (Win8.1+); на старых Windows — безопасный фолбэк на системный прокси по умолчанию.
+    HINTERNET s = WinHttpOpen(L"KDSFanLauncher/" KDS_APP_VERSION, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s)
+        s = WinHttpOpen(L"KDSFanLauncher/" KDS_APP_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) return nullptr;
     DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
     WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
@@ -435,46 +472,75 @@ static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url) {
     size_t slashPos = (size_t)(slash - url.c_str());
     wstring host = url.substr(scheme, slashPos - scheme);
     wstring path = slashPos < url.size() ? url.substr(slashPos) : L"/";
+    bool https = url.compare(0, 8, L"https://") == 0;
     const wchar_t* accept[] = { L"*/*" };
-    HINTERNET conn = WinHttpConnect(sess, host.c_str(), 443, 0);
+    HINTERNET conn = WinHttpConnect(sess, host.c_str(),
+                                    https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT, 0);
     if (!conn) return nullptr;
-    HINTERNET req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, nullptr, accept, 0);
+    // WINHTTP_FLAG_SECURE обязателен для HTTPS: без него WinHTTP шлёт открытый HTTP на 443-й порт.
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, nullptr, accept,
+                                       https ? WINHTTP_FLAG_SECURE : 0);
+    DWORD e = GetLastError();
     WinHttpCloseHandle(conn);
+    if (!req) SetLastError(e);
     return req;
 }
 
 static bool httpGetUtf8(const wstring& url, wstring& out, wstring& err) {
     HINTERNET sess = winHttpSession(30000);
-    if (!sess) { err = L"WinHttpOpen"; return false; }
-    bool ok = false;
+    if (!sess) { err = winHttpErrorText(L"WinHttpOpen", GetLastError()); return false; }
     HINTERNET req = winHttpOpenRequest(sess, url);
-    if (!req) { err = L"WinHttpConnect"; WinHttpCloseHandle(sess); return false; }
-    const wchar_t* headers[] = { L"User-Agent: KDSFanLauncher/" KDS_APP_VERSION,
-                                L"Accept: application/vnd.github+json" };
-    for (auto h : headers) WinHttpAddRequestHeaders(req, h, (DWORD)-1, 0);
-    if (!WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0)) { err = L"WinHttpSendRequest"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
-    if (!WinHttpReceiveResponse(req, nullptr)) { err = L"WinHttpReceiveResponse"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
-    DWORD status = 0;
-    wchar_t statusBuf[32] = {};
-    DWORD statusSize = sizeof(statusBuf);
-    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE, nullptr, statusBuf, &statusSize, nullptr)) { err = L"WinHttpQueryHeaders"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
-    status = (DWORD)wcstol(statusBuf, nullptr, 10);
-    if (status != 200) { err = L"HTTP " + std::to_wstring(status); WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
+    if (!req) { err = winHttpErrorText(L"WinHttpConnect/WinHttpOpenRequest", GetLastError()); WinHttpCloseHandle(sess); return false; }
+    // GitHub API требует Accept и User-Agent именно в заголовках запроса.
+    const wchar_t* headers = L"Accept: application/vnd.github+json\r\nUser-Agent: KDSFanLauncher\r\n";
+    if (!WinHttpSendRequest(req, headers, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        err = winHttpErrorText(L"WinHttpSendRequest", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    if (!WinHttpReceiveResponse(req, nullptr)) {
+        err = winHttpErrorText(L"WinHttpReceiveResponse", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    DWORD statusCode = 0;
+    DWORD dwSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                             &statusCode, &dwSize, WINHTTP_NO_HEADER_INDEX)) {
+        err = winHttpErrorText(L"WinHttpQueryHeaders", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    if (statusCode != 200) {
+        wchar_t statusText[128] = {};
+        DWORD statusTextSize = sizeof(statusText);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX,
+                                statusText, &statusTextSize, WINHTTP_NO_HEADER_INDEX) && statusText[0])
+            err = L"HTTP " + std::to_wstring(statusCode) + L" " + statusText;
+        else
+            err = L"HTTP " + std::to_wstring(statusCode);
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
     std::string raw;
     char buf[8192];
-    DWORD read = 0;
-    while (WinHttpReadData(req, buf, sizeof(buf), &read)) {
+    bool readOk = true;
+    DWORD readErr = 0;
+    for (;;) {
+        DWORD read = 0;
+        if (!WinHttpReadData(req, buf, sizeof(buf), &read)) { readOk = false; readErr = GetLastError(); break; }
         if (read == 0) break;
         raw.append(buf, read);
     }
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
-    if (wlen <= 0) { err = L"UTF8"; WinHttpCloseHandle(req); WinHttpCloseHandle(sess); return false; }
-    out.resize((size_t)wlen);
-    MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &out[0], wlen);
-    ok = true;
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(sess);
-    return ok;
+    if (!readOk) { err = winHttpErrorText(L"WinHttpReadData", readErr); return false; }
+    if (raw.empty()) { err = L"пустой ответ сервера"; return false; }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen <= 0) { err = L"ошибка декодирования UTF-8"; return false; }
+    out.resize((size_t)wlen);
+    MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &out[0], wlen);
+    return true;
 }
 
 static UpdateInfo checkUpdateInfo() {
@@ -729,8 +795,9 @@ static void updateDoneUi() {
     UpdateInfo info = g_lastUpdate;
     if (!info.ok || info.offline) {
         if (g_lastManual) {
-            if (MessageBoxW(g_main, L"Не удалось проверить обновления (нет сети или старая версия Windows).\r\n\r\n"
-                                L"Открыть страницу релизов GitHub?",
+            wstring reason = info.error.empty() ? wstring(L"неизвестная ошибка") : info.error;
+            if (MessageBoxW(g_main, (L"Не удалось проверить обновления.\r\n\r\nПричина: " + reason +
+                                      L"\r\n\r\nОткрыть страницу релизов GitHub?").c_str(),
                             L"Обновления", MB_YESNO | MB_ICONQUESTION) == IDYES)
                 ShellExecuteW(g_main, L"open", L"https://github.com/Andry33228/kds-fan-launcher/releases/latest",
                               nullptr, nullptr, SW_SHOWNORMAL);
@@ -742,8 +809,7 @@ static void updateDoneUi() {
         showUpdateDialog(g_main);
     } else if (g_lastManual) {
         MessageBoxW(g_main,
-                    (L"У вас последняя версия " + std::wstring(KDS_APP_VERSION) +
-                     L" (последняя: " + info.tag + L").").c_str(),
+                    (L"У вас установлена актуальная версия (v" + std::wstring(KDS_APP_VERSION) + L").").c_str(),
                     L"Обновления", MB_OK | MB_ICONINFORMATION);
     }
 }
@@ -3558,21 +3624,68 @@ static void offerPendingRollback() {
     // при «Нет» флаг остаётся — спросим снова при следующем запуске
 }
 
-void overlayEnsureVisible() {
+// ----------------------------- геометрия спидран-оверлея -----------------------------
+// Компактная плашка: размеры заданы в физических пикселях и НЕ умножаются на SC() —
+// иначе на 125–300% DPI плашка на 800×600 раздувается на пол-экрана или на весь экран.
+struct OverlaySize { int w, h, margin; };
+
+static OverlaySize overlaySizeFor(int screenW, int screenH) {
+    if (screenW <= 1024 || screenH <= 768) return { 150, 38, 12 };  // 800×600, 1024×768 и т.п.
+    if (screenW >= 1600 || screenH >= 1000) return { 190, 48, 12 }; // 1080p и выше
+    return { 168, 42, 12 };                                        // промежуточные (1280×800, 1440×900)
+}
+
+static void overlayUpdateFonts(int h) {
+    int timerPx = (std::max)(10, (int)lrintf(h * 0.40f));
+    static int lastPx = -1;
+    if (lastPx == timerPx && g_ovFontTimer && g_ovFontSmall) return;
+    int smallPx = (std::max)(8, (int)lrintf(h * 0.23f));
+    HFONT ft = CreateFontW(-timerPx, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HFONT fs = CreateFontW(-smallPx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (ft) { if (g_ovFontTimer) DeleteObject(g_ovFontTimer); g_ovFontTimer = ft; }
+    if (fs) { if (g_ovFontSmall) DeleteObject(g_ovFontSmall); g_ovFontSmall = fs; }
+    lastPx = timerPx;
+}
+
+static void overlayComputePos(int screenW, int screenH, const OverlaySize& os, int& x, int& y) {
+    // сохранённые координаты с другого разрешения не помещаются — уводим в правый верхний угол
+    bool outside = g_ovPrefX < 0 || g_ovPrefY < 0 ||
+                   g_ovPrefX + os.w > screenW || g_ovPrefY + os.h > screenH;
+    if (outside) {
+        x = (std::max)(0, screenW - os.w - os.margin);
+        y = os.margin;
+        if (y + os.h > screenH) y = 0;
+    } else {
+        x = std::clamp(g_ovPrefX, 0, (std::max)(0, screenW - os.w));
+        y = std::clamp(g_ovPrefY, 0, (std::max)(0, screenH - os.h));
+    }
+}
+
+static void overlayKeepTopMost() {
     if (!g_overlay) return;
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int ovw = SC(276), ovh = SC(64);
-    int maxX = sw > ovw ? sw - ovw : 0;
-    int maxY = sh > ovh ? sh - ovh : 0;
-    int x = std::clamp(g_ovPrefX, 0, maxX);
-    int y = std::clamp(g_ovPrefY, 0, maxY);
+    // не активируем оверлей и не трогаем owner/z-order, кроме TOPMOST
+    SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+void overlayEnsureVisible(int screenW = 0, int screenH = 0) {
+    if (!g_overlay) return;
+    int sw = screenW > 0 ? screenW : GetSystemMetrics(SM_CXSCREEN);
+    int sh = screenH > 0 ? screenH : GetSystemMetrics(SM_CYSCREEN);
+    OverlaySize os = overlaySizeFor(sw, sh);
+    int x = 0, y = 0;
+    overlayComputePos(sw, sh, os, x, y);
+    overlayUpdateFonts(os.h);
     RECT cur{};
     GetWindowRect(g_overlay, &cur);
-    if (cur.left != x || cur.top != y || cur.right - cur.left != ovw || cur.bottom - cur.top != ovh)
-        SetWindowPos(g_overlay, HWND_TOPMOST, x, y, ovw, ovh, SWP_NOACTIVATE);
+    if (cur.left != x || cur.top != y || cur.right - cur.left != os.w || cur.bottom - cur.top != os.h)
+        SetWindowPos(g_overlay, HWND_TOPMOST, x, y, os.w, os.h, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     else
-        SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        overlayKeepTopMost();
     g_ovLastScreenW = sw;
     g_ovLastScreenH = sh;
 }
@@ -3582,16 +3695,22 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT rc{};
         GetWindowRect(hwnd, &rc);
         int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-        int maxX = sw > SC(276) ? sw - SC(276) : 0, maxY = sh > SC(64) ? sh - SC(64) : 0;
-        g_ovPrefX = std::clamp((int)rc.left, 0, maxX);
-        g_ovPrefY = std::clamp((int)rc.top, 0, maxY);
+        OverlaySize os = overlaySizeFor(sw, sh);
+        g_ovPrefX = std::clamp((int)rc.left, 0, (std::max)(0, sw - os.w));
+        g_ovPrefY = std::clamp((int)rc.top, 0, (std::max)(0, sh - os.h));
         iniSetInt(L"Settings", L"OverlayX", g_ovPrefX);
         iniSetInt(L"Settings", L"OverlayY", g_ovPrefY);
+        overlayEnsureVisible(sw, sh);
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     if (msg == WM_DISPLAYCHANGE) {
-        // игра сменила разрешение (напр., 800×600) — возвращаем оверлей в видимую область
-        overlayEnsureVisible();
+        // lParam = LOWORD(ширина), HIWORD(высота) нового режима — не полагаемся на старые метрики
+        int nw = LOWORD(lp), nh = HIWORD(lp);
+        if (nw <= 0 || nh <= 0) {
+            nw = GetSystemMetrics(SM_CXSCREEN);
+            nh = GetSystemMetrics(SM_CYSCREEN);
+        }
+        overlayEnsureVisible(nw, nh);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -3642,10 +3761,10 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetLayeredWindowAttributes(hwnd, 0, (BYTE)next, LWA_ALPHA);
         } else if (cmd == 401) {
             int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-            int ovw = SC(276), ovh = SC(64);
-            g_ovPrefX = sw - ovw - SC(16);
-            g_ovPrefY = SC(12);
-            overlayEnsureVisible();
+            OverlaySize os = overlaySizeFor(sw, sh);
+            g_ovPrefX = (std::max)(0, sw - os.w - os.margin);
+            g_ovPrefY = os.margin;
+            overlayEnsureVisible(sw, sh);
             iniSetInt(L"Settings", L"OverlayX", g_ovPrefX);
             iniSetInt(L"Settings", L"OverlayY", g_ovPrefY);
         }
@@ -3658,8 +3777,12 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_TIMER) {
-        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-        if (sw != g_ovLastScreenW || sh != g_ovLastScreenH) overlayEnsureVisible();
+        if (wp == 2) {
+            // раз в 700 мс возвращаем оверлей наверх, не отбирая фокус у игры
+            overlayKeepTopMost();
+            return 0;
+        }
+        // wp == 1: плавная перерисовка таймера (геометрию меняем только по WM_DISPLAYCHANGE)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -3668,57 +3791,113 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{};
         GetClientRect(hwnd, &rc);
+        int W = rc.right, H = rc.bottom;
+
         HBRUSH bg = CreateSolidBrush(RGB(16, 16, 18));
         FillRect(hdc, &rc, bg);
         DeleteObject(bg);
-        HPEN pen = CreatePen(PS_SOLID, 2, RGB(232, 182, 76));
+        int border = (std::max)(1, H / 24);
+        HPEN pen = CreatePen(PS_SOLID, border, RGB(232, 182, 76));
         HGDIOBJ oP = SelectObject(hdc, pen);
         HGDIOBJ oB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
         SelectObject(hdc, oP); SelectObject(hdc, oB);
         DeleteObject(pen);
         SetBkMode(hdc, TRANSPARENT);
-        wstring line1 = fmtSR(srElapsed()) + (g_srPaused ? L"  [ПАУЗА]" : L"");
+
+        unsigned long long elapsed = srElapsed();
+        wstring timerText = fmtSR(elapsed);
+        wstring statusText;
+        if (g_srRunning && g_srPaused) statusText = (elapsed == 0) ? L"ГОТОВ" : L"ПАУЗА";
         // NEW PB мигание
         bool showNewPB = g_srNewPBFlash && (GetTickCount64() - g_srFlashTick < 3000) && ((GetTickCount64() / 300) % 2 == 0);
-        if (showNewPB) line1 += L"  ← NEW PB!";
-        wstring line2 = g_srPBms > 0 ? (L"PB " + srCategoryName(g_srCategory) + L" " + fmtSR((unsigned long long)g_srPBms)) : L"PB —";
-        HGDIOBJ oF = g_fontBold ? SelectObject(hdc, g_fontBold) : nullptr;
+
+        int pad = (std::max)(4, H / 10);
+        int line1Top = (std::max)(2, H / 16);
+        int line1Bottom = line1Top + (int)lrintf(H * 0.56f);
+        int line2Top = line1Bottom - 1;
+        int line2Bottom = H - (std::max)(2, H / 16);
+
+        HFONT fTimer = g_ovFontTimer ? g_ovFontTimer : g_fontBold;
+        HFONT fSmall = g_ovFontSmall ? g_ovFontSmall : g_font;
+        HGDIOBJ oldFont = SelectObject(hdc, fTimer);
+
+        SIZE szTimer{};
+        GetTextExtentPoint32W(hdc, timerText.c_str(), (int)timerText.size(), &szTimer);
+        SIZE szStatus{};
+        if (!statusText.empty()) {
+            SelectObject(hdc, fSmall);
+            GetTextExtentPoint32W(hdc, statusText.c_str(), (int)statusText.size(), &szStatus);
+            SelectObject(hdc, fTimer);
+        }
+        int gap = (std::max)(3, H / 12);
+        int totalW = szTimer.cx + (statusText.empty() ? 0 : gap + szStatus.cx);
+        int startX = (std::max)(pad, (W - totalW) / 2);
         SetTextColor(hdc, RGB(232, 182, 76));
-        RECT r1{0, SC(4), rc.right, SC(34)};
-        DrawTextW(hdc, line1.c_str(), -1, &r1, DT_CENTER | DT_SINGLELINE);
-        // дельта к PB — цветной текст (зелёное = быстрее PB, красное = медленнее)
-        if (g_srShowDelta && g_srPBms > 0 && g_srRunning) {
-            long long diff = (long long)srElapsed() - (long long)g_srPBms;
+        RECT r1{ startX, line1Top, (std::min)(W - pad, startX + (int)szTimer.cx + 4), line1Bottom };
+        DrawTextW(hdc, timerText.c_str(), -1, &r1, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        if (!statusText.empty()) {
+            SelectObject(hdc, fSmall);
+            SetTextColor(hdc, RGB(205, 200, 190));
+            RECT rS{ startX + szTimer.cx + gap, line1Top, W - pad, line1Bottom };
+            DrawTextW(hdc, statusText.c_str(), -1, &rS, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+
+        wstring pbText = g_srPBms > 0 ? (L"PB " + srCategoryName(g_srCategory) + L" " + fmtSR((unsigned long long)g_srPBms)) : L"PB —";
+        wstring rightText;
+        COLORREF rightCol = RGB(205, 200, 190);
+        if (showNewPB) {
+            rightText = L"NEW PB!";
+            rightCol = RGB(120, 230, 130);
+        } else if (g_srShowDelta && g_srPBms > 0 && g_srRunning && elapsed > 0) {
+            // дельта к PB: зелёная = быстрее рекорда, красная = медленнее
+            long long diff = (long long)elapsed - (long long)g_srPBms;
             wchar_t diffBuf[32];
             if (diff < 0) swprintf_s(diffBuf, L"−%02llu:%02llu.%02llu", (-diff) / 60000, ((-diff) % 60000) / 1000, ((-diff) % 1000) / 10);
             else swprintf_s(diffBuf, L"+%02llu:%02llu.%02llu", diff / 60000, (diff % 60000) / 1000, (diff % 1000) / 10);
-            SIZE sz{}; GetTextExtentPoint32W(hdc, line1.c_str(), (int)line1.size(), &sz);
-            RECT rDelta{sz.cx + SC(6), SC(4), rc.right, SC(34)};
-            SetTextColor(hdc, diff < 0 ? RGB(120, 220, 120) : RGB(240, 100, 100));
-            DrawTextW(hdc, diffBuf, -1, &rDelta, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            SetTextColor(hdc, RGB(232, 182, 76));
+            rightText = diffBuf;
+            rightCol = diff < 0 ? RGB(120, 220, 120) : RGB(240, 100, 100);
         }
-        if (g_font) SelectObject(hdc, g_font);
+
+        SelectObject(hdc, fSmall);
+        SIZE szRight{};
+        if (!rightText.empty()) GetTextExtentPoint32W(hdc, rightText.c_str(), (int)rightText.size(), &szRight);
         SetTextColor(hdc, RGB(200, 200, 200));
-        RECT r2{0, SC(36), rc.right, SC(58)};
-        DrawTextW(hdc, line2.c_str(), -1, &r2, DT_CENTER | DT_SINGLELINE);
-        if (oF) SelectObject(hdc, oF);
+        if (rightText.empty()) {
+            RECT r2{ pad, line2Top, W - pad, line2Bottom };
+            DrawTextW(hdc, pbText.c_str(), -1, &r2, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        } else {
+            int rightX = (std::max)(pad, W - pad - (int)szRight.cx);
+            RECT r2{ pad, line2Top, (std::max)(pad + 8, rightX - 4), line2Bottom };
+            DrawTextW(hdc, pbText.c_str(), -1, &r2, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SetTextColor(hdc, rightCol);
+            RECT rR{ rightX, line2Top, W - pad + 2, line2Bottom };
+            DrawTextW(hdc, rightText.c_str(), -1, &rR, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+        SelectObject(hdc, oldFont);
         EndPaint(hwnd, &ps);
         return 0;
     }
+    if (msg == WM_NCDESTROY) {
+        if (g_ovFontTimer) { DeleteObject(g_ovFontTimer); g_ovFontTimer = nullptr; }
+        if (g_ovFontSmall) { DeleteObject(g_ovFontSmall); g_ovFontSmall = nullptr; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-void srStart() {
+// Старт игры: оверлей показывается в состоянии ГОТОВ (00:00.0), секундомер НЕ идёт.
+// Отсчёт запускает только сам игрок клавишей F9 (старт / пауза).
+void srArm() {
     srLoadPB();
-    g_srRunning = true;
-    g_srPaused = false;
+    g_srRunning = true;  // спидран-сессия активна, оверлей показан
+    g_srPaused = true;   // секундомер стоит на 00:00.0
     g_srAccumMs = 0;
-    g_srStartTick = GetTickCount64();
+    g_srStartTick = 0;
+    g_srNewPBFlash = false;
     if (g_overlay && g.speedrunEnabled) {
         overlayEnsureVisible(); // игра могла уже сменить разрешение до старта спидран-сессии
         ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
-        SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        overlayKeepTopMost();
         InvalidateRect(g_overlay, nullptr, FALSE);
     }
 }
@@ -3727,20 +3906,25 @@ void srFinish() {
     g_srRunning = false;
     g_srPaused = false;
     g_srAccumMs = 0;
+    g_srStartTick = 0;
     if (g_overlay) ShowWindow(g_overlay, SW_HIDE);
 }
+// F9: старт с 00:00.0 / пауза / продолжение после паузы
 void srTogglePause() {
     if (!g_srRunning) return;
     if (g_srPaused) { g_srStartTick = GetTickCount64(); g_srPaused = false; }
     else { g_srAccumMs += GetTickCount64() - g_srStartTick; g_srPaused = true; }
     if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
 }
+// F10: если время > 0 — фиксация забега и проверка PB, затем сброс в 00:00.0 (на паузе, оверлей видим)
 void srResetByHotkey() {
-    if (g_srRunning) srSavePBIfBest(srElapsed());
-    g_srRunning = false;
-    g_srPaused = false;
+    if (!g_srRunning) return;
+    unsigned long long elapsed = srElapsed();
+    if (elapsed > 0) srSavePBIfBest(elapsed);
     g_srAccumMs = 0;
-    if (g_overlay) ShowWindow(g_overlay, SW_HIDE);
+    g_srStartTick = 0;
+    g_srPaused = true;
+    if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
 }
 
 void loadGameOptionsUi() {
@@ -3778,6 +3962,8 @@ void loadGameOptionsUi() {
     int master = std::clamp(parseIntStr(getAttrW(doc, L"sfx", L"mastervolume"), 96), 0, 100);
     if (g_goMusicTrack) SendMessageW(g_goMusicTrack, TBM_SETPOS, TRUE, music);
     if (g_goMasterTrack) SendMessageW(g_goMasterTrack, TBM_SETPOS, TRUE, master);
+    if (g_goMusicTrack) InvalidateRect(g_goMusicTrack, nullptr, FALSE);
+    if (g_goMasterTrack) InvalidateRect(g_goMasterTrack, nullptr, FALSE);
     if (g_goMusicVal) SetWindowTextW(g_goMusicVal, std::to_wstring(music).c_str());
     if (g_goMasterVal) SetWindowTextW(g_goMasterVal, std::to_wstring(master).c_str());
     status(L"Загружен: " + path);
@@ -4010,6 +4196,181 @@ bool controlInsideCard(HWND ctl) {
     return false;
 }
 
+// ----------------------------- ползунки громкости (owner-draw в тёмной теме) -----------------------------
+static bool g_volSliderHover[2] = { false, false }; // 0 — музыка, 1 — звук
+
+static int volSliderIndex(HWND h) {
+    if (h == g_goMusicTrack) return 0;
+    if (h == g_goMasterTrack) return 1;
+    return -1;
+}
+
+// Тёмная тема: отключаем системную (светлую) отрисовку UxTheme; светлая — тема по умолчанию.
+static void themeVolumeSlider(HWND h, bool dark) {
+    if (!h) return;
+    if (dark) SetWindowTheme(h, L"", L"");
+    else SetWindowTheme(h, nullptr, nullptr);
+    InvalidateRect(h, nullptr, TRUE);
+}
+
+// Ползунок целиком рисуем сами в WM_PAINT (как чекбоксы/кнопки): нативный трекбар в тёмной теме
+// без UxTheme при частичных перерисовках (hover, TBM_SETPOS) шлёт неполные NM_CUSTOMDRAW,
+// поэтому его отрисовку не используем. Геометрию канала и бегунка берём у самого трекбара.
+static void paintVolumeSlider(HWND hwnd, HDC hdc) {
+    int idx = volSliderIndex(hwnd);
+    // Трекбар при смене позиции инвалидирует только области старого и нового бегунка —
+    // если позиция изменилась с прошлой отрисовки, заказываем полную перерисовку ползунка.
+    int pos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+    static int lastPos[2] = { -1, -1 };
+    if (idx >= 0 && lastPos[idx] != pos) {
+        lastPos[idx] = pos;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    RECT crc{};
+    GetClientRect(hwnd, &crc);
+    HBRUSH bg = CreateSolidBrush(controlInsideCard(hwnd) ? COL_DARK_CARD : COL_DARK_PANEL);
+    FillRect(hdc, &crc, bg);
+    DeleteObject(bg);
+
+    RECT ch{};
+    SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+    if (ch.right <= ch.left) {
+        ch.left = SC(8); ch.right = crc.right - SC(8);
+        ch.top = SC(10); ch.bottom = SC(14);
+    }
+    RECT th{};
+    SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
+    if (th.right <= th.left) {
+        // запасной расчёт, если трекбар ещё не вернул прямоугольник бегунка
+        int mn = (int)SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
+        int mx = (int)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+        int pos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+        int tw = SC(11);
+        int travel = (ch.right - ch.left) - tw;
+        int x = ch.left + (mx > mn ? (int)((long long)travel * (pos - mn) / (mx - mn)) : 0);
+        th.left = x; th.right = x + tw; th.top = SC(2); th.bottom = SC(24);
+    }
+
+    // желобок: высота SC(5) по центру канала, фон #2A2A32, граница #40404C, скруглённый
+    int grooveH = SC(5);
+    int cy = (ch.top + ch.bottom) / 2;
+    RECT groove{ ch.left, cy - grooveH / 2, ch.right, cy - grooveH / 2 + grooveH };
+    if (groove.bottom <= groove.top) groove.bottom = groove.top + 1;
+    int pill = grooveH;
+    {
+        HBRUSH br = CreateSolidBrush(RGB(42, 42, 50));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(64, 64, 76));
+        HGDIOBJ oB = SelectObject(hdc, br);
+        HGDIOBJ oP = SelectObject(hdc, pen);
+        RoundRect(hdc, groove.left, groove.top, groove.right, groove.bottom, pill, pill);
+        SelectObject(hdc, oB);
+        SelectObject(hdc, oP);
+        DeleteObject(br);
+        DeleteObject(pen);
+    }
+
+    // заполненная часть слева от бегунка — приглушённый оранжевый акцент;
+    // правый конец уходит под бегунок, поэтому обрезка по региону не нужна
+    int fillRight = (th.left + th.right) / 2;
+    if (fillRight > groove.left) {
+        int fr = (std::min)(fillRight + pill, (int)groove.right);
+        HBRUSH abr = CreateSolidBrush(RGB(176, 98, 40));
+        HPEN apen = CreatePen(PS_SOLID, 1, RGB(206, 124, 52));
+        HGDIOBJ oB = SelectObject(hdc, abr);
+        HGDIOBJ oP = SelectObject(hdc, apen);
+        RoundRect(hdc, groove.left, groove.top, fr, groove.bottom, pill, pill);
+        SelectObject(hdc, oB);
+        SelectObject(hdc, oP);
+        DeleteObject(abr);
+        DeleteObject(apen);
+    }
+
+    // бегунок: фон #444450, при наведении/фокусе #525260; рамка #666675 / мягкая оранжевая
+    bool hot = (idx >= 0 && g_volSliderHover[idx]) || GetFocus() == hwnd;
+    COLORREF tFill = hot ? RGB(82, 82, 96) : RGB(68, 68, 80);
+    COLORREF tBorder = hot ? RGB(226, 140, 60) : RGB(102, 102, 117);
+    int rad = SC(6); // диаметр угла 6 px = радиус 3 px
+    {
+        HBRUSH tbr = CreateSolidBrush(tFill);
+        HPEN tpen = CreatePen(PS_SOLID, 1, tBorder);
+        HGDIOBJ oB = SelectObject(hdc, tbr);
+        HGDIOBJ oP = SelectObject(hdc, tpen);
+        RoundRect(hdc, th.left, th.top, th.right, th.bottom, rad, rad);
+        SelectObject(hdc, oB);
+        SelectObject(hdc, oP);
+        DeleteObject(tbr);
+        DeleteObject(tpen);
+    }
+    // короткая вертикальная насечка по центру бегунка
+    int cx = (th.left + th.right) / 2;
+    int cy2 = (th.top + th.bottom) / 2;
+    int half = SC(4);
+    {
+        HPEN grip = CreatePen(PS_SOLID, (std::max)(1, SC(1)), hot ? RGB(235, 205, 175) : RGB(140, 140, 156));
+        HGDIOBJ oG = SelectObject(hdc, grip);
+        MoveToEx(hdc, cx, cy2 - half, nullptr);
+        LineTo(hdc, cx, cy2 + half);
+        SelectObject(hdc, oG);
+        DeleteObject(grip);
+    }
+}
+
+LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    int idx = volSliderIndex(hwnd);
+    if (idx >= 0) {
+        switch (msg) {
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, SliderSubclassProc, 0x51D1);
+            g_volSliderHover[idx] = false;
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        case WM_ERASEBKGND:
+            if (g.darkTheme) return 1; // фон рисуем сами в WM_PAINT
+            break;
+        case WM_PAINT:
+            if (g.darkTheme) {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(hwnd, &ps);
+                paintVolumeSlider(hwnd, hdc);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            break; // светлая тема — системная (темизированная) отрисовка трекбара
+        case WM_PRINTCLIENT:
+            if (g.darkTheme) { paintVolumeSlider(hwnd, (HDC)wp); return 0; }
+            break;
+        case WM_MOUSEMOVE:
+            if (!g_volSliderHover[idx]) {
+                g_volSliderHover[idx] = true;
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case WM_MOUSELEAVE:
+            g_volSliderHover[idx] = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED:
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+            // только перерисовка бегунка; обработку мыши/клавиатуры не перехватываем
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        default:
+            break;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 // Прогресс-бар: отключаем систему и красим сами (оранжевый акцент темы)
 static void applyProgressTheme(HWND h) {
     if (!h) return;
@@ -4049,7 +4410,12 @@ BOOL CALLBACK EnumThemeProc(HWND h, LPARAM lp) {
         }
     } else if (lstrcmpW(cls, L"ComboBox") == 0) {
         themeComboBox(h, dark);
-    } else if (lstrcmpW(cls, L"SysTabControl32") == 0 || lstrcmpW(cls, L"msctls_trackbar32") == 0 ||
+    } else if (lstrcmpW(cls, L"msctls_trackbar32") == 0) {
+        if (h == g_goMusicTrack || h == g_goMasterTrack)
+            themeVolumeSlider(h, dark); // тёмная: без UxTheme; светлая: тема по умолчанию
+        else
+            SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    } else if (lstrcmpW(cls, L"SysTabControl32") == 0 ||
                lstrcmpW(cls, L"Edit") == 0 || lstrcmpW(cls, L"ListBox") == 0) {
         SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
     }
@@ -4827,6 +5193,8 @@ static void updateSaveButtonsState();
 void showPage(int idx) {
     for (int i = 0; i < 5; i++)
         if (g_panels[i]) ShowWindow(g_panels[i], i == idx ? SW_SHOW : SW_HIDE);
+    // Версия — только на вкладке «Настройки» (индекс 4)
+    if (g_verLabel) ShowWindow(g_verLabel, idx == 4 ? SW_SHOW : SW_HIDE);
     if (idx == 2) updateSaveButtonsState(); // вкладка «Эпизоды и статистика»
 }
 
@@ -5590,7 +5958,7 @@ void togglePlay() {
     g_startedTick = GetTickCount64();
     g_sessionStartUnix = (long long)time(nullptr);
     discordRequestUpdate();
-    if (g.developerMode && g.speedrunEnabled) srStart();
+    if (g.developerMode && g.speedrunEnabled) srArm();
     if (g.soundsEnabled) MessageBeep(MB_OK);
     SetWindowTextW(g_playBtn, L"■  Завершить");
     SetTimer(g_main, TIMER_ID, 1000, nullptr);
@@ -5681,6 +6049,7 @@ void createSettingsPage(HWND p) {
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS);
     SendMessageW(g_goMusicTrack, TBM_SETRANGEMIN, FALSE, 0);
     SendMessageW(g_goMusicTrack, TBM_SETRANGEMAX, TRUE, 100);
+    SetWindowSubclass(g_goMusicTrack, SliderSubclassProc, 0x51D1, 0);
     g_goMusicVal = mkStatic(p, L"64", 510, 228, 50, 20);
     mkStatic(p, L"Глубина цвета:", 600, 232, 120, 20);
     const wchar_t* depths[] = {L"16", L"32"};
@@ -5692,9 +6061,10 @@ void createSettingsPage(HWND p) {
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS);
     SendMessageW(g_goMasterTrack, TBM_SETRANGEMIN, FALSE, 0);
     SendMessageW(g_goMasterTrack, TBM_SETRANGEMAX, TRUE, 100);
+    SetWindowSubclass(g_goMasterTrack, SliderSubclassProc, 0x51D1, 0);
     g_goMasterVal = mkStatic(p, L"96", 510, 252, 50, 20);
     mkButton(p, L"Применить к активной сборке", 24, 276, 210, 22, ID_GO_APPLY);
-    g_goStatus = mkStatic(p, L"", 432, 276, 284, 40);
+    g_goStatus = mkStatic(p, L"", 432, 276, 284, 40, SS_PATHELLIPSIS);
     mkButton(p, L"Убить game.exe", 244, 276, 180, 22, ID_GO_KILL);
 
     mk(p, L"BUTTON", L"О программе", 12, 310, 824, 80, 0, WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
@@ -5724,7 +6094,10 @@ void createSettingsPage(HWND p) {
     g_chkAutoUpdate = mk(p, L"BUTTON", L"Проверять обновления при запуске", 12, 462, 430, 22, ID_SET_AUTO_UPDATE,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkAutoUpdate, BM_SETCHECK, g.autoUpdateCheck ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_btnCheckUpdate = mkButton(p, L"Проверить обновления", 448, 458, 376, 26, ID_CHECK_UPDATE);
+    g_btnCheckUpdate = mkButton(p, L"Проверить обновления", 448, 458, 260, 26, ID_CHECK_UPDATE);
+    // Версия приложения — динамически из KDS_APP_VERSION, приглушённая, справа от кнопки обновления.
+    g_verLabel = mkStatic(p, L"Версия " KDS_APP_VERSION, 716, 462, 124, 18,
+                          SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX);
 }
 
 // ----------------------------- subclass панелей -----------------------------
@@ -5986,6 +6359,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wp;
         SetBkMode(hdc, TRANSPARENT);
+        if ((HWND)lp == g_verLabel) {
+            // приглушённый текст версии, фон — панель текущей темы
+            SetTextColor(hdc, g.darkTheme ? RGB(150, 140, 122) : RGB(128, 112, 88));
+            return (LRESULT)(g.darkTheme ? g_brushDark : g_brushLight);
+        }
         bool inCard = controlInsideCard((HWND)lp);
         if (g.darkTheme) {
             SetTextColor(hdc, COL_DARK_TEXT);
@@ -6347,7 +6725,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.speedrunEnabled) {
                 RegisterHotKey(hwnd, 100, 0, VK_F9);
                 RegisterHotKey(hwnd, 101, 0, VK_F10);
-                if (g_playing) srStart();
+                if (g_playing) srArm();
             } else {
                 UnregisterHotKey(hwnd, 100);
                 UnregisterHotKey(hwnd, 101);
@@ -7470,20 +7848,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         RegisterClassW(&oc);
         int sw = GetSystemMetrics(SM_CXSCREEN);
         int sh = GetSystemMetrics(SM_CYSCREEN);
-        int ovw = SC(276), ovh = SC(64);
-        g_ovPrefX = iniGetInt(L"Settings", L"OverlayX", sw - ovw - SC(16));
-        g_ovPrefY = iniGetInt(L"Settings", L"OverlayY", SC(12));
-        int ovx = std::clamp(g_ovPrefX, 0, sw > ovw ? sw - ovw : 0);
-        int ovy = std::clamp(g_ovPrefY, 0, sh > ovh ? sh - ovh : 0);
-        // без owner: не скрывается при сворачивании лаунчера и не зависит от его z-order
+        OverlaySize os = overlaySizeFor(sw, sh);
+        g_ovPrefX = iniGetInt(L"Settings", L"OverlayX", (std::max)(0, sw - os.w - os.margin));
+        g_ovPrefY = iniGetInt(L"Settings", L"OverlayY", os.margin);
+        int ovx = 0, ovy = 0;
+        overlayComputePos(sw, sh, os, ovx, ovy);
+        // без owner (родитель строго nullptr): не скрывается при сворачивании лаунчера и не зависит от его z-order;
+        // WS_EX_NOACTIVATE + SWP_NOACTIVATE — оверлей никогда не отбирает фокус у игры
         g_overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"KDSOverlay", L"",
-                                    WS_POPUP, ovx, ovy, ovw, ovh, nullptr, nullptr, hInst, nullptr);
+                                    WS_POPUP | WS_VISIBLE, ovx, ovy, os.w, os.h, nullptr, nullptr, hInst, nullptr);
         if (g_overlay) {
             int alpha = std::clamp(iniGetInt(L"Settings", L"OverlayAlpha", 210), 50, 255);
             SetLayeredWindowAttributes(g_overlay, 0, (BYTE)alpha, LWA_ALPHA);
+            overlayUpdateFonts(os.h);
             g_ovLastScreenW = sw;
             g_ovLastScreenH = sh;
-            SetTimer(g_overlay, 1, 50, nullptr);
+            SetTimer(g_overlay, 1, 50, nullptr);  // плавная перерисовка таймера
+            SetTimer(g_overlay, 2, 700, nullptr); // удержание поверх игры (500–1000 мс)
+            ShowWindow(g_overlay, SW_HIDE);       // показываем только при старте игры (состояние ГОТОВ)
         }
         if (g.developerMode && g.speedrunEnabled) {
             RegisterHotKey(hwnd, 100, 0, VK_F9);
