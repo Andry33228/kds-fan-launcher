@@ -51,7 +51,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.3"
+#define KDS_APP_VERSION L"1.0.4"
 
 using std::wstring;
 using std::vector;
@@ -3428,11 +3428,14 @@ static void pbResetAll() {
     }
 }
 
+// NM_CUSTOMDRAW от ListView приходит родителю — обрабатывается в MainWndProc / PbWndProc
+static LRESULT listViewOnCustomDraw(NMLVCUSTOMDRAW* lvc);
+
 LRESULT CALLBACK PbWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        g_pbList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEW, L"",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL,
+        g_pbList = CreateWindowExW(0, WC_LISTVIEW, L"",
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
             SC(12), SC(12), SC(536), SC(280), hwnd, (HMENU)(INT_PTR)IDC_PBLIST, GetModuleHandleW(nullptr), nullptr);
         ListView_SetExtendedListViewStyle(g_pbList, LVS_EX_FULLROWSELECT);
         ListView_SetBkColor(g_pbList, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD);
@@ -3475,6 +3478,13 @@ LRESULT CALLBACK PbWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g.darkTheme) { SetBkColor(hdc, COL_DARK_PANEL); SetTextColor(hdc, COL_DARK_TEXT); return (LRESULT)g_brushDark; }
         SetBkColor(hdc, COL_LIGHT_PANEL); SetTextColor(hdc, RGB(42, 33, 19));
         return (LRESULT)g_brushLight;
+    }
+    case WM_NOTIFY: {
+        LPNMHDR hdr = (LPNMHDR)lp;
+        if (hdr->code == NM_CUSTOMDRAW && hdr->hwndFrom == g_pbList) {
+            return listViewOnCustomDraw((NMLVCUSTOMDRAW*)lp);
+        }
+        break;
     }
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_PB_DELETE) { pbDeleteSelected(); return 0; }
@@ -4897,17 +4907,22 @@ LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
 
 // ----------------------------- тёмные заголовок списка и полоса вкладок -----------------------------
 LRESULT CALLBACK HeaderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    if (msg == WM_PAINT && g.darkTheme) {
+    if (msg == WM_PAINT) {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{}; GetClientRect(hwnd, &rc);
-        HBRUSH fill = CreateSolidBrush(COL_DARK_EDIT);
+        bool dark = g.darkTheme;
+        // шапка чуть светлее тела таблицы
+        COLORREF hdrBg = dark ? RGB(44, 44, 52) : RGB(232, 221, 196);
+        COLORREF hdrText = dark ? COL_DARK_TEXT : RGB(42, 33, 19);
+        COLORREF sep = dark ? RGB(80, 80, 90) : RGB(200, 186, 154);
+        HBRUSH fill = CreateSolidBrush(hdrBg);
         FillRect(hdc, &rc, fill);
         DeleteObject(fill);
         HFONT f = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
         HGDIOBJ oF = f ? SelectObject(hdc, f) : nullptr;
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COL_DARK_TEXT);
+        SetTextColor(hdc, hdrText);
         int count = Header_GetItemCount(hwnd);
         for (int i = 0; i < count; i++) {
             RECT ir{};
@@ -4919,20 +4934,28 @@ LRESULT CALLBACK HeaderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
             it.cchTextMax = 128;
             if (!Header_GetItem(hwnd, i, &it)) continue;
             RECT tr = ir;
-            tr.left += 6; tr.right -= 4;
-            UINT fmt = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+            tr.left += SC(6); tr.right -= SC(4);
+            UINT fmt = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
             UINT just = it.fmt & HDF_JUSTIFYMASK;
             if (just == HDF_CENTER) fmt |= DT_CENTER;
             else if (just == HDF_RIGHT) fmt |= DT_RIGHT;
             else fmt |= DT_LEFT;
             DrawTextW(hdc, buf, -1, &tr, fmt);
-            HPEN sep = CreatePen(PS_SOLID, 1, RGB(90, 90, 100));
-            HGDIOBJ oP = SelectObject(hdc, sep);
-            MoveToEx(hdc, ir.right - 1, ir.top + 3, nullptr);
-            LineTo(hdc, ir.right - 1, ir.bottom - 3);
+            // тонкий вертикальный разделитель между колонками (не затрагивает верхние пиксели букв)
+            HPEN pen = CreatePen(PS_SOLID, 1, sep);
+            HGDIOBJ oP = SelectObject(hdc, pen);
+            MoveToEx(hdc, ir.right - 1, ir.top + 2, nullptr);
+            LineTo(hdc, ir.right - 1, ir.bottom - 2);
             SelectObject(hdc, oP);
-            DeleteObject(sep);
+            DeleteObject(pen);
         }
+        // тонкая нижняя линия под шапкой
+        HPEN botPen = CreatePen(PS_SOLID, 1, sep);
+        HGDIOBJ oBP = SelectObject(hdc, botPen);
+        MoveToEx(hdc, rc.left, rc.bottom - 1, nullptr);
+        LineTo(hdc, rc.right, rc.bottom - 1);
+        SelectObject(hdc, oBP);
+        DeleteObject(botPen);
         if (oF) SelectObject(hdc, oF);
         EndPaint(hwnd, &ps);
         return 0;
@@ -5537,28 +5560,12 @@ void createGamePage(HWND p) {
     updateUnityControlsState();
 }
 
-// Лёгкие разделители строк в тёмной теме (системные gridlines там отключены)
+// Отрисовка мягких разделителей строк в тёмной теме (сетка в тёмной теме выключена).
+// NM_CUSTOMDRAW обрабатывается в MainWndProc / PbWndProc (приходит родителю ListView),
+// поэтому здесь только WM_PAINT.
 LRESULT CALLBACK ListViewDrawProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    // Цветное выделение строки в тёмной теме для списка PB (оранжево-тёмный фон + белый текст)
-    if (msg == WM_NOTIFY && g.darkTheme && GetDlgCtrlID(hwnd) == IDC_PBLIST) {
-        NMHDR* nm = (NMHDR*)lp;
-        if (nm->code == NM_CUSTOMDRAW) {
-            NMLVCUSTOMDRAW* lvc = (NMLVCUSTOMDRAW*)lp;
-            switch (lvc->nmcd.dwDrawStage) {
-            case CDDS_PREPAINT:
-                return CDRF_NOTIFYITEMDRAW;
-            case CDDS_ITEMPREPAINT:
-                if (lvc->nmcd.uItemState & CDIS_SELECTED) {
-                    lvc->clrText = RGB(255, 255, 255);
-                    lvc->clrTextBk = RGB(210, 100, 20);
-                    return CDRF_NEWFONT;
-                }
-                break;
-            }
-        }
-    }
     if (msg == WM_PAINT && g.darkTheme) {
-        // системная отрисовка списка, потом мягкие разделители строк (сетка в тёмной теме выключена)
+        // системная отрисовка остовного каркаса ListView (границы уже убраны стилями)
         DefSubclassProc(hwnd, WM_PAINT, 0, 0);
         HDC dc = GetDC(hwnd);
         int count = (int)SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0);
@@ -5579,13 +5586,90 @@ LRESULT CALLBACK ListViewDrawProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UIN
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+// Кастомная отрисовка строк ListView: мягкое выделение в стиле «Достижений»,
+// никакой ядовито-синей полосы и пунктирной рамки фокуса (CDRF_SKIPDEFAULT).
+// Вызывается из MainWndProc / PbWndProc, т.к. NM_CUSTOMDRAW приходит родителю ListView.
+static LRESULT listViewOnCustomDraw(NMLVCUSTOMDRAW* lvc) {
+    switch (lvc->nmcd.dwDrawStage) {
+    case CDDS_PREPAINT:
+        return CDRF_NOTIFYITEMDRAW;
+    case CDDS_ITEMPREPAINT: {
+        HWND lv = lvc->nmcd.hdr.hwndFrom;
+        HDC hdc = lvc->nmcd.hdc;
+        int item = (int)lvc->nmcd.dwItemSpec;
+        bool selected = ListView_GetItemState(lv, item, LVIS_SELECTED) != 0;
+        bool dark = g.darkTheme;
+        // Цвета выделения в едином стиле с «Достижениями»
+        COLORREF bg = selected ? (dark ? RGB(70, 50, 20) : RGB(255, 230, 180))
+                               : (dark ? COL_DARK_CARD : COL_LIGHT_CARD);
+        COLORREF fg = selected ? RGB(255, 255, 255) : (dark ? COL_DARK_TEXT : RGB(42, 33, 19));
+        // В светлой теме текст ВСЕГДА тёмный, в т.ч. на выделенной строке RGB(255,230,180)
+        // В тёмной теме выделенная строка: фон RGB(70,50,20) + акцентная рамка COL_ACCENT + светлый текст
+
+        RECT rowRc{};
+        ListView_GetItemRect(lv, item, &rowRc, LVIR_BOUNDS);
+
+        // фон всей строки
+        HBRUSH fill = CreateSolidBrush(bg);
+        FillRect(hdc, &rowRc, fill);
+        DeleteObject(fill);
+        // акцентная полоска выделения (мягкая рамка вокруг строки)
+        if (selected) {
+            HPEN pen = CreatePen(PS_SOLID, 1, COL_ACCENT);
+            HGDIOBJ oP = SelectObject(hdc, pen);
+            HGDIOBJ oB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, rowRc.left, rowRc.top, rowRc.right, rowRc.bottom);
+            SelectObject(hdc, oP);
+            SelectObject(hdc, oB);
+            DeleteObject(pen);
+        }
+        // тонкий горизонтальный разделитель между строками
+        HPEN divPen = CreatePen(PS_SOLID, 1, dark ? RGB(64, 64, 74) : RGB(214, 198, 166));
+        HGDIOBJ oDP = SelectObject(hdc, divPen);
+        MoveToEx(hdc, rowRc.left, rowRc.bottom - 1, nullptr);
+        LineTo(hdc, rowRc.right, rowRc.bottom - 1);
+        SelectObject(hdc, oDP);
+        DeleteObject(divPen);
+        // отрисовка всех колонок строки строго в Unicode + шрифт g_font
+        HWND hdr = ListView_GetHeader(lv);
+        int colCount = hdr ? (int)Header_GetItemCount(hdr) : 0;
+        int scrollX = GetScrollPos(lv, SB_HORZ);
+        HGDIOBJ oldFont = SelectObject(hdc, g_font);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, fg);
+        for (int col = 0; col < colCount; ++col) {
+            RECT hdrRc{};
+            Header_GetItemRect(hdr, col, &hdrRc);
+            RECT cellRc{ hdrRc.left - scrollX + SC(6), rowRc.top, hdrRc.right - scrollX - SC(6), rowRc.bottom };
+            wchar_t buf[512]{};
+            LVITEMW lvi{};
+            lvi.iSubItem = col;
+            lvi.pszText = buf;
+            lvi.cchTextMax = 512;
+            SendMessageW(lv, LVM_GETITEMTEXTW, item, reinterpret_cast<LPARAM>(&lvi));
+            if (cellRc.right > cellRc.left && buf[0]) {
+                DrawTextW(hdc, buf, -1, &cellRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+        }
+        SelectObject(hdc, oldFont);
+        return CDRF_SKIPDEFAULT; // не полагаться на системную отрисовку (ни синего, ни пунктира)
+    }
+    }
+    return CDRF_DODEFAULT;
+}
+
 HWND makeList(HWND p, int id, int x, int y, int w, int h) {
     HWND l = mk(p, WC_LISTVIEWW, L"", x, y, w, h, id,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL, WS_EX_CLIENTEDGE);
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL, 0);
     SendMessageW(l, WM_SETFONT, (WPARAM)g_font, TRUE);
+    if (HWND hdr = ListView_GetHeader(l))
+        SendMessageW(hdr, WM_SETFONT, (WPARAM)g_font, TRUE); // шрифт шапки — чтобы высота комфортная
     DWORD ext = LVS_EX_FULLROWSELECT;
     if (!g.darkTheme) ext |= LVS_EX_GRIDLINES;
     ListView_SetExtendedListViewStyle(l, ext);
+    ListView_SetBkColor(l, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD);
+    ListView_SetTextColor(l, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
+    ListView_SetTextBkColor(l, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD);
     SetWindowSubclass(l, ListViewDrawProc, 0x1B2C, 0);
     return l;
 }
@@ -6064,7 +6148,7 @@ void createSettingsPage(HWND p) {
     SetWindowSubclass(g_goMasterTrack, SliderSubclassProc, 0x51D1, 0);
     g_goMasterVal = mkStatic(p, L"96", 510, 252, 50, 20);
     mkButton(p, L"Применить к активной сборке", 24, 276, 210, 22, ID_GO_APPLY);
-    g_goStatus = mkStatic(p, L"", 432, 276, 284, 40, SS_PATHELLIPSIS);
+    g_goStatus = mkStatic(p, L"", 432, 276, 284, 40);
     mkButton(p, L"Убить game.exe", 244, 276, 180, 22, ID_GO_KILL);
 
     mk(p, L"BUTTON", L"О программе", 12, 310, 824, 80, 0, WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
@@ -6593,6 +6677,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int i = ListView_GetNextItem(g_profList, -1, LVNI_SELECTED);
             if (i >= 0) { g.activeProfile = i; saveData(); refreshAllLists(); }
             return 0;
+        }
+        // NM_CUSTOMDRAW от ListView приходит родителю (MAIN окну) — обрабатываем здесь,
+        // чтобы убрать синее выделение #0078D7 и пунктир DrawFocusRect.
+        if (hdr->code == NM_CUSTOMDRAW) {
+            HWND lvSrc = hdr->hwndFrom;
+            if (lvSrc == g_profList || lvSrc == g_packList || lvSrc == g_epList || lvSrc == g_pbList) {
+                return listViewOnCustomDraw((NMLVCUSTOMDRAW*)lp);
+            }
         }
         break;
     }
