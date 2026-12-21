@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include <ctime>
@@ -72,7 +73,7 @@ constexpr int ID_ACHLIST = 1250, ID_ACHSUMMARY = 1251;
 constexpr int ID_EPPROGRESS = 1260;
 constexpr int ID_SET_PATH = 1501, ID_SET_BROWSE = 1502, ID_SET_EXPORT = 1504, ID_SET_RESET = 1505, ID_SET_DARK = 1506,
               ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508, ID_SET_AUTO_UPDATE = 1510, ID_CHECK_UPDATE = 1511,
-              ID_SET_DEVELOPER = 1512;
+              ID_SET_DEVELOPER = 1512, ID_SET_SNOW = 1513;
 constexpr int ID_GO_FULL = 1600, ID_GO_BACKBUFFER = 1601, ID_GO_FPS = 1602, ID_GO_TIMELIMIT = 1603,
               ID_GO_AUTOSCROLL = 1604, ID_GO_CURSORS = 1605, ID_GO_APPLY = 1606, ID_GO_MUSIC = 1610,
               ID_GO_MASTER = 1611, ID_GO_BITDEPTH = 1612;
@@ -81,7 +82,7 @@ constexpr int ID_SAVE_READ = 1270, ID_SAVE_UNLOCK = 1271;
 constexpr int ID_SLOT_COMBO = 1272, ID_SLOT_SAVE = 1273, ID_SLOT_LOAD = 1274, ID_SNAP_FOLDER = 1275;
 constexpr int ID_GO_LOGLOGIC = 1613, ID_GO_LOGPAINT = 1614, ID_GO_LOGSOUND = 1615, ID_GO_OPENLOG = 1616, ID_GO_KILL = 1617;
 constexpr int ID_OPT_SPEEDRUN = 1025;
-constexpr UINT_PTR TIMER_ID = 42;
+constexpr UINT_PTR TIMER_ID = 42, TIMER_SNOW = 43;
 
 const wchar_t* TAB_NAMES[5] = {L"Игра", L"Моды и сборки", L"Эпизоды и статистика", L"Достижения", L"Настройки"};
 constexpr wchar_t PANEL_CLASS[] = L"KDSLauncherPanel";
@@ -188,7 +189,7 @@ RECT g_ovBtnRcPlayPause{}, g_ovBtnRcFinish{}, g_ovBtnRcReset{}, g_ovBtnRcMenu{};
 bool g_ovBtnHoverPlayPause = false, g_ovBtnHoverFinish = false, g_ovBtnHoverReset = false, g_ovBtnHoverMenu = false;
 bool g_ovBtnPressedPlayPause = false, g_ovBtnPressedFinish = false, g_ovBtnPressedReset = false, g_ovBtnPressedMenu = false;
 HWND g_mutSpeedCombo = nullptr, g_mutAngryCombo = nullptr, g_mutApplyBtn = nullptr, g_mutRollbackBtn = nullptr;
-HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr, g_chkDeveloper = nullptr;
+HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr, g_chkDeveloper = nullptr, g_chkSnow = nullptr;
 HWND g_verLabel = nullptr; // «Версия x.y.z» в правом нижнем углу вкладки «Настройки»
 bool g_srRunning = false, g_srPaused = false;
 ULONGLONG g_srStartTick = 0, g_srAccumMs = 0;
@@ -261,6 +262,120 @@ COLORREF themeBgColor() { return g.darkTheme ? COL_DARK_PANEL : COL_LIGHT_PANEL;
 COLORREF cardBgColor() { return g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD; }
 COLORREF cardBorderColor() { return g.darkTheme ? COL_DARK_CARD_BORDER : COL_LIGHT_CARD_BORDER; }
 int SC(int v) { return (int)lrintf((float)v * g_dpiScale); } // 96-DPI координаты -> физические
+
+// Новогодний снег (включается галочкой «Новогодний снег» на вкладке «Настройки»)
+bool g_newYearSnow = false;
+struct Snowflake { int x, y, vy; float phase, amp; int r; };
+vector<Snowflake> g_snowflakes;
+HDC g_snowMemDC = nullptr;
+HBITMAP g_snowMemBmp = nullptr;
+int g_snowMemW = 0, g_snowMemH = 0;
+HBRUSH g_snowBrushWhite = nullptr, g_snowBrushBlue = nullptr;
+
+// Переиспользуемый offscreen DC для отрисовки снега поверх кэша баннера.
+static void EnsureSnowMemDC(int W, int H) {
+    if (g_snowMemDC && g_snowMemBmp && g_snowMemW == W && g_snowMemH == H) return;
+    if (g_snowMemBmp) { DeleteObject(g_snowMemBmp); g_snowMemBmp = nullptr; }
+    if (g_snowMemDC) { DeleteDC(g_snowMemDC); g_snowMemDC = nullptr; }
+    g_snowMemW = g_snowMemH = 0;
+    g_snowMemDC = CreateCompatibleDC(nullptr);
+    if (g_snowMemDC) {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = W;
+        bi.bmiHeader.biHeight = -H; // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (bmp) {
+            g_snowMemBmp = bmp;
+            SelectObject(g_snowMemDC, bmp);
+            g_snowMemW = W; g_snowMemH = H;
+        }
+    }
+}
+
+// Точный прямоугольник баннера в клиентских координатах (тот же, что рисует drawBanner)
+static RECT SnowBannerRect() {
+    RECT r{};
+    r.left = SC(6);
+    r.top = SC(6);
+    r.right = SC(6) + SC(856);
+    r.bottom = SC(6) + SC(86);
+    return r;
+}
+
+static void ClampSnowflake(Snowflake& fl, const RECT& br) {
+    const int minX = br.left + fl.r;
+    const int maxX = br.right - fl.r - 1;
+    const int minY = br.top + fl.r;
+    const int maxY = br.bottom - fl.r - 1;
+    if (maxX >= minX) fl.x = std::max(minX, std::min(maxX, fl.x));
+    else fl.x = (br.left + br.right) / 2;
+    if (maxY >= minY) fl.y = std::max(minY, std::min(maxY, fl.y));
+    else fl.y = (br.top + br.bottom) / 2;
+}
+
+// Инициализация снежинок при включении галочки.
+static void InitSnowflakes() {
+    g_snowflakes.clear();
+    g_snowflakes.reserve(50);
+    srand((unsigned)GetTickCount64());
+    const RECT br = SnowBannerRect();
+    const int bannerW = br.right - br.left;
+    const int bannerH = br.bottom - br.top;
+    for (int i = 0; i < 50; i++) {
+        Snowflake fl;
+        fl.x = br.left + rand() % bannerW;
+        fl.y = br.top + rand() % bannerH;
+        fl.vy = 1 + (rand() % 3);
+        fl.phase = (float)(rand() % 1000) / 1000.0f * 6.283185307f;
+        fl.amp = 0.5f + (float)(rand() % 20) / 10.0f;
+        fl.r = SC(1 + (rand() % 3));
+        g_snowflakes.push_back(fl);
+    }
+    for (auto& fl : g_snowflakes) ClampSnowflake(fl, br);
+    g_snowBrushWhite = CreateSolidBrush(RGB(245, 250, 255));
+    g_snowBrushBlue = CreateSolidBrush(RGB(175, 200, 228));
+}
+
+// Обновление позиций снежинок (вызывается по таймеру TIMER_SNOW).
+static void UpdateSnowflakes() {
+    const RECT br = SnowBannerRect();
+    const int bannerW = br.right - br.left;
+    for (auto& fl : g_snowflakes) {
+        fl.y += fl.vy;
+        fl.x += (int)(sinf(fl.phase) * fl.amp);
+        fl.phase += 0.05f;
+        if (fl.y > br.bottom) {
+            fl.y = br.top + fl.r;
+            fl.x = br.left + fl.r + rand() % std::max(1, bannerW - 2 * fl.r);
+        }
+        ClampSnowflake(fl, br);
+    }
+}
+
+// Отрисовка снежинок на указанном контексте (только в зоне баннера).
+static void DrawSnowflakes(HDC hdc, int W, int H) {
+    if (g_snowflakes.empty()) return;
+    const RECT br = SnowBannerRect();
+    const int bannerTop = br.top;
+    for (auto& fl : g_snowflakes) {
+        if (fl.y < bannerTop || fl.y >= br.bottom) continue;
+        if (fl.x < br.left || fl.x >= br.right) continue;
+        HBRUSH brush = g.darkTheme ? g_snowBrushWhite : g_snowBrushBlue;
+        HBRUSH oldBrush = (HBRUSH)SelectObject(hdc, brush);
+        HPEN oldPen = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
+        if (fl.r < 3)
+            Rectangle(hdc, fl.x - fl.r, fl.y - fl.r, fl.x + fl.r + 1, fl.y + fl.r + 1);
+        else
+            Ellipse(hdc, fl.x - fl.r, fl.y - fl.r, fl.x + fl.r, fl.y + fl.r);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+    }
+}
 
 void freeBannerCache(); // forward — определение ниже, у drawBanner
 
@@ -1130,6 +1245,7 @@ void loadData() {
     g.soundsEnabled = iniGetInt(L"Settings", L"SoundsEnabled", 1) != 0;
     g.autoUpdateCheck = iniGetInt(L"Settings", L"AutoUpdateCheck", 1) != 0;
     g.developerMode = iniGetInt(L"Settings", L"DeveloperMode", 0) != 0;
+    g_newYearSnow = iniGetInt(L"Settings", L"NewYearSnow", 0) != 0;
     if (g.discordClientId.empty()) g.discordClientId = DISCORD_DEFAULT_CLIENT_ID;
     for (int i = 0; i < 14; i++) {
         int v = iniGetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), 0);
@@ -1220,6 +1336,7 @@ void saveData() {
     iniSetInt(L"Settings", L"SoundsEnabled", g.soundsEnabled ? 1 : 0);
     iniSetInt(L"Settings", L"AutoUpdateCheck", g.autoUpdateCheck ? 1 : 0);
     iniSetInt(L"Settings", L"DeveloperMode", g.developerMode ? 1 : 0);
+    iniSetInt(L"Settings", L"NewYearSnow", g_newYearSnow ? 1 : 0);
     iniSetInt(L"Settings", L"PendingRollback", g_srPendingRollback ? 1 : 0);
     iniSet(L"Settings", L"ChallengeProfileDir", g_srChallengeProfileDir);
     for (int i = 0; i < 14; i++) iniSetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), g.epDone[i]);
@@ -4906,15 +5023,6 @@ static ControlState& ctrlState(HWND hwnd) {
     return it->second;
 }
 
-static void dbgState(HWND hwnd, const wchar_t* msg) {
-    FILE* f = _wfopen(L"C:\\Users\\User\\AppData\\Local\\Temp\\kds-dbg.log", L"a");
-    if (f) {
-        ControlState& st = ctrlState(hwnd);
-        fwprintf(f, L"%s hwnd=%p checked=%u pressed=%u hover=%u\n", msg, (void*)hwnd, st.checked ? 1u : 0u, st.pressed ? 1u : 0u, st.hover ? 1u : 0u);
-        fclose(f);
-    }
-}
-
 static bool ctrlCursorInside(HWND hwnd) {
     if (!IsWindowEnabled(hwnd)) return false;
     RECT rc{}; GetClientRect(hwnd, &rc);
@@ -5012,12 +5120,9 @@ LRESULT CALLBACK CheckSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
         paintCheck(hwnd, (HDC)wp);
         return 0;
     case BM_GETCHECK:
-        dbgState(hwnd, L"BM_GETCHECK");
         return st.checked ? BST_CHECKED : BST_UNCHECKED;
     case BM_SETCHECK: {
-        dbgState(hwnd, L"BM_SETCHECK before");
         st.checked = (wp != BST_UNCHECKED);
-        dbgState(hwnd, L"BM_SETCHECK after");
         InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
     }
@@ -5057,6 +5162,13 @@ LRESULT CALLBACK CheckSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
             ctrlClick(hwnd);
         }
         InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case BM_CLICK: {
+        if (!IsWindowEnabled(hwnd)) return 0;
+        st.checked = !st.checked;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        ctrlClick(hwnd);
         return 0;
     }
     case WM_CAPTURECHANGED:
@@ -5551,6 +5663,8 @@ void showPage(int idx) {
         if (g_panels[i]) ShowWindow(g_panels[i], i == idx ? SW_SHOW : SW_HIDE);
     // Версия — только на вкладке «Настройки» (индекс 4)
     if (g_verLabel) ShowWindow(g_verLabel, idx == 4 ? SW_SHOW : SW_HIDE);
+    // Чекбокс «Новогодний снег» — только на вкладке «Настройки»
+    if (g_chkSnow) ShowWindow(g_chkSnow, idx == 4 ? SW_SHOW : SW_HIDE);
     if (idx == 2) updateSaveButtonsState(); // вкладка «Эпизоды и статистика»
 }
 
@@ -6502,7 +6616,9 @@ void createSettingsPage(HWND p) {
     g_chkDark = mk(p, L"BUTTON", L"Тёмная тема оформления", 12, 394, 300, 22, ID_SET_DARK,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDark, BM_SETCHECK, g.darkTheme ? BST_CHECKED : BST_UNCHECKED, 0);
-    mkStatic(p, L"тёмный заголовок окна (DWM, Win10/11)", 320, 396, 400, 20);
+    g_chkSnow = mk(p, L"BUTTON", L"Новогодний снег", 650, 394, 170, 22, ID_SET_SNOW,
+                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    SendMessageW(g_chkSnow, BM_SETCHECK, g_newYearSnow ? BST_CHECKED : BST_UNCHECKED, 0);
     g_chkDiscord = mk(p, L"BUTTON", L"Discord Rich Presence (статус в Дискорде)", 12, 418, 420, 22, ID_SET_DISCORD,
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDiscord, BM_SETCHECK, g.discordEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -6634,19 +6750,61 @@ void freeBannerCache() {
     g_bannerCacheSub.clear();
 }
 
-void drawBanner(HDC hdc, const RECT& rc) {
-    int W = rc.right - rc.left, H = rc.bottom - rc.top;
+// Композит баннера со снегом: копируем баннер из кэша в снежный DC, рисуем снег,
+// затем выводим paint-область (часть баннера — из снежного DC, остаток — из кэша).
+static void BlitSnowComposite(HDC hdc, const RECT& paint, HDC snowDC, HBITMAP cacheBmp, int W, int H) {
+    const RECT br = SnowBannerRect();
+    HDC src = CreateCompatibleDC(hdc);
+    if (src) {
+        HBITMAP old = (HBITMAP)SelectObject(src, cacheBmp);
+        BitBlt(snowDC, br.left, br.top, br.right - br.left, br.bottom - br.top,
+               src, br.left, br.top, SRCCOPY);
+        SelectObject(src, old);
+        DeleteDC(src);
+    }
+    DrawSnowflakes(snowDC, W, H);
+    RECT inter;
+    IntersectRect(&inter, &paint, &br);
+    RECT rest = paint;
+    SubtractRect(&rest, &paint, &inter);
+    // Снег рисуется ПОСЛЕДНИМ: SubtractRect для не-выпуклого rest может вернуть
+    // bounding-box, покрывающий inter, и затирка кэшем после снега снесла бы его.
+    if (!IsRectEmpty(&rest)) {
+        HDC src2 = CreateCompatibleDC(hdc);
+        if (src2) {
+            HBITMAP old2 = (HBITMAP)SelectObject(src2, cacheBmp);
+            BitBlt(hdc, rest.left, rest.top, rest.right - rest.left, rest.bottom - rest.top,
+                   src2, rest.left, rest.top, SRCCOPY);
+            SelectObject(src2, old2);
+            DeleteDC(src2);
+        }
+    }
+    if (!IsRectEmpty(&inter)) {
+        BitBlt(hdc, inter.left, inter.top, inter.right - inter.left, inter.bottom - inter.top,
+               snowDC, inter.left, inter.top, SRCCOPY);
+    }
+}
+
+void drawBanner(HDC hdc, const RECT& canvas, const RECT& paint) {
+    int W = canvas.right - canvas.left, H = canvas.bottom - canvas.top;
     if (W <= 0 || H <= 0) return;
     bool dark = g.darkTheme;
-    // кэш валиден — только быстрый BitBlt
+    // кэш валиден — BitBlt кэша (с снегом поверх, если включён)
     if (g_bannerCache && g_bannerCacheW == W && g_bannerCacheH == H &&
         g_bannerCacheDark == dark && g_bannerCacheSub == g_bannerSub) {
-        HDC mdc = CreateCompatibleDC(hdc);
-        if (mdc) {
-            HBITMAP old = (HBITMAP)SelectObject(mdc, g_bannerCache);
-            BitBlt(hdc, rc.left, rc.top, W, H, mdc, 0, 0, SRCCOPY);
-            SelectObject(mdc, old);
-            DeleteDC(mdc);
+        if (g_newYearSnow) {
+            EnsureSnowMemDC(W, H);
+            if (g_snowMemDC && g_snowMemBmp && g_bannerCache)
+                BlitSnowComposite(hdc, paint, g_snowMemDC, g_bannerCache, W, H);
+        } else {
+            HDC mdc = CreateCompatibleDC(hdc);
+            if (mdc) {
+                HBITMAP old = (HBITMAP)SelectObject(mdc, g_bannerCache);
+                BitBlt(hdc, paint.left, paint.top, paint.right - paint.left, paint.bottom - paint.top,
+                       mdc, paint.left, paint.top, SRCCOPY);
+                SelectObject(mdc, old);
+                DeleteDC(mdc);
+            }
         }
         return;
     }
@@ -6654,7 +6812,7 @@ void drawBanner(HDC hdc, const RECT& rc) {
     freeBannerCache();
     if (!g_gdiplusToken) {
         HBRUSH b = CreateSolidBrush(themeBgColor());
-        FillRect(hdc, &rc, b);
+        FillRect(hdc, &canvas, b);
         DeleteObject(b);
         return;
     }
@@ -6750,15 +6908,20 @@ void drawBanner(HDC hdc, const RECT& rc) {
             back.UnlockBits(&bd);
         }
     }
-    // BitBlt кэша на экран
-    HDC mdc = CreateCompatibleDC(hdc);
-    if (mdc && g_bannerCache) {
-        HBITMAP old = (HBITMAP)SelectObject(mdc, g_bannerCache);
-        BitBlt(hdc, rc.left, rc.top, W, H, mdc, 0, 0, SRCCOPY);
-        SelectObject(mdc, old);
-        DeleteDC(mdc);
-    } else if (mdc) {
-        DeleteDC(mdc);
+    // Вывод кэша на экран (с снегом поверх, если включён)
+    if (g_newYearSnow) {
+        EnsureSnowMemDC(W, H);
+        if (g_snowMemDC && g_snowMemBmp && g_bannerCache)
+            BlitSnowComposite(hdc, paint, g_snowMemDC, g_bannerCache, W, H);
+    } else if (g_bannerCache) {
+        HDC mdc = CreateCompatibleDC(hdc);
+        if (mdc) {
+            HBITMAP old = (HBITMAP)SelectObject(mdc, g_bannerCache);
+            BitBlt(hdc, paint.left, paint.top, paint.right - paint.left, paint.bottom - paint.top,
+                   mdc, paint.left, paint.top, SRCCOPY);
+            SelectObject(mdc, old);
+            DeleteDC(mdc);
+        }
     }
 }
 
@@ -6870,7 +7033,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{}; GetClientRect(hwnd, &rc);
-        drawBanner(hdc, rc);
+        drawBanner(hdc, rc, ps.rcPaint);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -6959,6 +7122,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 Profile* pr = activeProfile();
                 SetWindowTextW(g_sessionLbl, (L"▶ Сессия идёт " + fmtHMS(e) + L": " +
                                               (pr ? pr->name : wstring(L""))).c_str());
+            }
+        }
+        if (wp == TIMER_SNOW && g_newYearSnow) {
+            if (!IsIconic(g_main)) {
+                UpdateSnowflakes();
+                RECT rcBanner = SnowBannerRect();
+                InvalidateRect(g_main, &rcBanner, FALSE);
             }
         }
         return 0;
@@ -7126,6 +7296,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 UnregisterHotKey(hwnd, 102);
                 srFinish();
             }
+            return 0;
+        }
+        if (code == BN_CLICKED && id == ID_SET_SNOW) {
+            const int chk = (int)SendMessageW(ctl, BM_GETCHECK, 0, 0);
+            g_newYearSnow = (chk == BST_CHECKED);
+            saveData();
+            if (g_newYearSnow) {
+                InitSnowflakes();
+                SetTimer(g_main, TIMER_SNOW, 40, nullptr);
+            } else {
+                KillTimer(g_main, TIMER_SNOW);
+            }
+            if (g_main) InvalidateRect(g_main, nullptr, FALSE);
             return 0;
         }
         if (code == BN_CLICKED && id == ID_CHECK_UPDATE) {
@@ -7930,8 +8113,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         g_appClosing = true;
         if (g_hasProc) { TerminateProcess(g_proc.hProcess, 0); g_hasProc = false; }
+        KillTimer(g_main, TIMER_SNOW);
         if (g_overlay) { DestroyWindow(g_overlay); g_overlay = nullptr; }
         freeBannerCache(); // освобождаем кэш баннера при выходе
+        if (g_snowMemDC) { DeleteDC(g_snowMemDC); g_snowMemDC = nullptr; }
+        if (g_snowMemBmp) { DeleteObject(g_snowMemBmp); g_snowMemBmp = nullptr; }
+        g_snowMemW = g_snowMemH = 0;
+        if (g_snowBrushWhite) { DeleteObject(g_snowBrushWhite); g_snowBrushWhite = nullptr; }
+        if (g_snowBrushBlue) { DeleteObject(g_snowBrushBlue); g_snowBrushBlue = nullptr; }
         PostQuitMessage(0);
         return 0;
     }
@@ -8311,6 +8500,12 @@ benchMark(L"CreateWindowExW main window");
     createAchPage(g_panels[3]);
     createSettingsPage(g_panels[4]);
 benchMark(L"create* pages (all tabs)");
+
+// Новогодний снег: запускаем таймер сразу, если галочка уже включена в ini
+if (g_newYearSnow && g_main) {
+    InitSnowflakes();
+    SetTimer(g_main, TIMER_SNOW, 40, nullptr);
+}
 
     applyTheme(g.darkTheme);
     benchMark(L"applyTheme");
