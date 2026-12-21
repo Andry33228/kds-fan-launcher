@@ -52,7 +52,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.5"
+#define KDS_APP_VERSION L"1.0.6"
 
 using std::wstring;
 using std::vector;
@@ -608,7 +608,7 @@ static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wc
 }
 
 // HEAD-запрос к github.com/releases/latest с отключённым автoredirect.
-// Возвращает заголовок Location (например .../releases/tag/1.0.5) — тег свежего релиза.
+// Возвращает заголовок Location (например .../releases/tag/1.0.6) — тег свежего релиза.
 // GitHub без редиректа возвращает 302 + Location; с редиректом Location теряется (стало 200).
 static bool httpHeadLocation(const wstring& url, wstring& location, wstring& err) {
     HINTERNET sess = winHttpSession(30000);
@@ -720,7 +720,7 @@ static UpdateInfo checkUpdateInfo() {
     wstring location, headErr;
     const wstring latestUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/latest";
     if (httpHeadLocation(latestUrl, location, headErr)) {
-        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.5, и v1.0.5).
+        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.6, и v1.0.6).
         size_t pos = location.find(L"/releases/tag/");
         if (pos != wstring::npos) {
             size_t start = pos + 14; // длина "/releases/tag/"
