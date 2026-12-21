@@ -469,7 +469,7 @@ static HINTERNET winHttpSession(DWORD timeoutMs) {
     return s;
 }
 
-static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url) {
+static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wchar_t* method = L"GET") {
     const wchar_t* p = url.c_str();
     size_t scheme = wcsstr(p, L"://") - p + 3;
     const wchar_t* q = url.c_str() + scheme;
@@ -484,12 +484,61 @@ static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url) {
                                     https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT, 0);
     if (!conn) return nullptr;
     // WINHTTP_FLAG_SECURE обязателен для HTTPS: без него WinHTTP шлёт открытый HTTP на 443-й порт.
-    HINTERNET req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, nullptr, accept,
+    HINTERNET req = WinHttpOpenRequest(conn, method, path.c_str(), nullptr, nullptr, accept,
                                        https ? WINHTTP_FLAG_SECURE : 0);
     DWORD e = GetLastError();
     WinHttpCloseHandle(conn);
     if (!req) SetLastError(e);
     return req;
+}
+
+// HEAD-запрос к github.com/releases/latest с отключённым автoredirect.
+// Возвращает заголовок Location (например .../releases/tag/1.0.5) — тег свежего релиза.
+// GitHub без редиректа возвращает 302 + Location; с редиректом Location теряется (стало 200).
+static bool httpHeadLocation(const wstring& url, wstring& location, wstring& err) {
+    HINTERNET sess = winHttpSession(30000);
+    if (!sess) { err = winHttpErrorText(L"WinHttpOpen", GetLastError()); return false; }
+    HINTERNET req = winHttpOpenRequest(sess, url, L"HEAD");
+    if (!req) { err = winHttpErrorText(L"WinHttpConnect/WinHttpOpenRequest", GetLastError()); WinHttpCloseHandle(sess); return false; }
+    // ОБЯЗАТЕЛЬНО отключаем автопереход по редиректам на запросе, иначе Location исчезнет.
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+    WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+    const wchar_t* headers = L"User-Agent: KDSFanLauncher/" KDS_APP_VERSION "\r\n";
+    if (!WinHttpSendRequest(req, headers, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        err = winHttpErrorText(L"WinHttpSendRequest", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    if (!WinHttpReceiveResponse(req, nullptr)) {
+        err = winHttpErrorText(L"WinHttpReceiveResponse", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    DWORD statusCode = 0;
+    DWORD dwSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &dwSize, WINHTTP_NO_HEADER_INDEX)) {
+        err = winHttpErrorText(L"WinHttpQueryHeaders status", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    bool isRedirect = (statusCode == 301 || statusCode == 302 || statusCode == 303 ||
+                       statusCode == 307 || statusCode == 308);
+    if (isRedirect) {
+        wchar_t locBuf[2048] = {};
+        DWORD locSize = sizeof(locBuf);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                locBuf, &locSize, WINHTTP_NO_HEADER_INDEX) && locBuf[0]) {
+            location = locBuf;
+        }
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(sess);
+    if (location.empty()) {
+        err = L"нет Location-редиректа (HTTP " + std::to_wstring(statusCode) + L")";
+        return false;
+    }
+    return true;
 }
 
 static bool httpGetUtf8(const wstring& url, wstring& out, wstring& err) {
@@ -551,9 +600,50 @@ static bool httpGetUtf8(const wstring& url, wstring& out, wstring& err) {
 
 static UpdateInfo checkUpdateInfo() {
     UpdateInfo info;
+    // Основной способ: HEAD на github.com/releases/latest без редиректа, читаем Location.
+    // Не depende от квоты api.github.com и не парсит JSON.
+    wstring location, headErr;
+    const wstring latestUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/latest";
+    if (httpHeadLocation(latestUrl, location, headErr)) {
+        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.5, и v1.0.5).
+        size_t pos = location.find(L"/releases/tag/");
+        if (pos != wstring::npos) {
+            size_t start = pos + 14; // длина "/releases/tag/"
+            size_t end = location.find_first_of(L"/?#", start);
+            if (end == wstring::npos) end = location.size();
+            info.tag = location.substr(start, end - start);
+        }
+        if (info.tag.empty()) {
+            // Фолбэк: последняя сегмент пути
+            size_t lastSlash = location.find_last_of(L"/\\");
+            if (lastSlash != wstring::npos) info.tag = location.substr(lastSlash + 1);
+        }
+        info.releaseUrl = location;
+        info.ok = !info.tag.empty();
+        if (info.ok) {
+            info.version = info.tag;
+            if (!info.version.empty() && info.version[0] == L'v') info.version = info.version.substr(1);
+            // URL архива формируем напрямую (без JSON).
+            info.assetUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/download/" + info.tag + L"/KDSFanLauncher-portable.zip";
+            info.assetName = L"KDSFanLauncher-portable.zip";
+            info.assetKind = L"zip";
+            SemVer latest = parseSemver(info.tag), cur = parseSemver(KDS_APP_VERSION);
+            if (latest.valid && cur.valid) info.hasUpdate = compareSemver(info.tag, KDS_APP_VERSION) > 0;
+        }
+        return info;
+    }
+    // Запасной фолбэк: api.github.com (JSON) — только если Location не пришёл.
     wstring json, err;
-    const wchar_t* url = L"https://api.github.com/repos/Andry33228/kds-fan-launcher/releases/latest";
-    if (!httpGetUtf8(url, json, err)) { info.offline = true; info.error = err; return info; }
+    const wchar_t* apiUrl = L"https://api.github.com/repos/Andry33228/kds-fan-launcher/releases/latest";
+    if (!httpGetUtf8(apiUrl, json, err)) {
+        info.offline = true;
+        if (err.find(L"403") != wstring::npos || err.find(L"429") != wstring::npos) {
+            info.error = L"Лимит запросов GitHub API (попробуйте позже или без VPN)";
+        } else {
+            info.error = err.empty() ? headErr : err;
+        }
+        return info;
+    }
     size_t brace = json.find(L'{');
     if (brace == wstring::npos) { info.error = L"JSON"; return info; }
     size_t end = findJsonObjectEnd(json, brace);
