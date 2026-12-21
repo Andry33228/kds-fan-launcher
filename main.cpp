@@ -51,7 +51,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.4"
+#define KDS_APP_VERSION L"1.0.5"
 
 using std::wstring;
 using std::vector;
@@ -183,6 +183,10 @@ HWND g_goLogLogic = nullptr, g_goLogPaint = nullptr, g_goLogSound = nullptr;
 HWND g_slotCombo = nullptr, g_chkSpeedrun = nullptr, g_overlay = nullptr, g_chkProfOriginal = nullptr;
 int g_ovPrefX = 0, g_ovPrefY = 0, g_ovLastScreenW = 0, g_ovLastScreenH = 0;
 HFONT g_ovFontTimer = nullptr, g_ovFontSmall = nullptr; // шрифты компактной плашки оверлея
+// Кнопки оверлея (режим разработчика): рисуются как области, не забирают фокус у игры
+RECT g_ovBtnRcPlayPause{}, g_ovBtnRcFinish{}, g_ovBtnRcReset{}, g_ovBtnRcMenu{};
+bool g_ovBtnHoverPlayPause = false, g_ovBtnHoverFinish = false, g_ovBtnHoverReset = false, g_ovBtnHoverMenu = false;
+bool g_ovBtnPressedPlayPause = false, g_ovBtnPressedFinish = false, g_ovBtnPressedReset = false, g_ovBtnPressedMenu = false;
 HWND g_mutSpeedCombo = nullptr, g_mutAngryCombo = nullptr, g_mutApplyBtn = nullptr, g_mutRollbackBtn = nullptr;
 HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr, g_chkDeveloper = nullptr;
 HWND g_verLabel = nullptr; // «Версия x.y.z» в правом нижнем углу вкладки «Настройки»
@@ -216,6 +220,8 @@ void speedrunPbShowDialog(HWND owner);
 HWND mkButton(HWND p, const wchar_t* t, int x, int y, int w, int h, int id);
 LRESULT CALLBACK HeaderSubclassProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 wstring srCategoryName(int cat);
+void srTogglePause();
+void srResetByHotkey();
 // -------- TGA preview (loading.tga) --------
 struct TgaImage { int w = 0, h = 0, bpp = 0; bool topDown = false; std::vector<uint8_t> rgba; }; // BGRA
 struct TgaSource { wstring desc; wstring fullPath; std::string entryName; bool fromBnd = false; int bpp = 0; int w = 0, h = 0; wstring inner; };
@@ -901,6 +907,28 @@ wstring parentDir(const wstring& p) {
     size_t pos = p.find_last_of(L"\\/");
     return pos == wstring::npos ? L"" : p.substr(0, pos);
 }
+// Компактное отображение длинного пути: "C:\...\Папка\файл.ext"
+static wstring compactPathDisplay(const wstring& fullPath, UINT maxLen) {
+    if (fullPath.size() <= maxLen) return fullPath;
+    size_t colon = fullPath.find(L':');
+    if (colon != wstring::npos && colon + 1 < fullPath.size()) {
+        wstring drive = fullPath.substr(0, colon + 1);          // "C:"
+        if (fullPath[colon + 1] == L'\\') drive += L'\\';       // "C:\"
+        size_t lastSlash = fullPath.find_last_of(L"\\/");
+        if (lastSlash != wstring::npos && lastSlash > colon + 1) {
+            wstring fileName = fullPath.substr(lastSlash + 1);
+            size_t parentSlash = fullPath.find_last_of(L"\\/", lastSlash - 1);
+            wstring parentDirName;
+            if (parentSlash != wstring::npos && parentSlash > colon + 1)
+                parentDirName = fullPath.substr(parentSlash + 1, lastSlash - parentSlash - 1);
+            wstring result = drive + L"...";
+            if (!parentDirName.empty()) result += parentDirName + L"\\";
+            result += fileName;
+            if (result.size() <= maxLen) return result;
+        }
+    }
+    return fullPath.substr(0, maxLen);
+}
 wstring lower(wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return (wchar_t)towlower(c); });
     return s;
@@ -1520,6 +1548,37 @@ bool mergeKeyValues(const wstring& path, const std::vector<std::pair<std::string
     for (auto& l : lines) { out += l; out += "\r\n"; }
     return writeAllBytes(path, out);
 }
+// Удаляет пары ключ=значение (без учёта регистра) из ini/conf, остальные строки сохраняет.
+bool removeIniKeys(const wstring& path, const std::vector<std::string>& keys) {
+    std::vector<std::string> lines;
+    std::string content;
+    if (readAllBytes(path, content)) {
+        std::string cur;
+        for (char c : content) {
+            if (c == '\n') { lines.push_back(trimCopy(cur)); cur.clear(); }
+            else cur += c;
+        }
+        if (!trimCopy(cur).empty()) lines.push_back(trimCopy(cur));
+    }
+    std::vector<std::string> out;
+    for (auto& line : lines) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) { out.push_back(line); continue; }
+        std::string k = trimCopy(line.substr(0, eq));
+        std::string kl = k;
+        std::transform(kl.begin(), kl.end(), kl.begin(), [](char c) { return (char)tolower((unsigned char)c); });
+        bool drop = false;
+        for (auto& key : keys) {
+            std::string kl2 = key;
+            std::transform(kl2.begin(), kl2.end(), kl2.begin(), [](char c) { return (char)tolower((unsigned char)c); });
+            if (kl == kl2) { drop = true; break; }
+        }
+        if (!drop) out.push_back(line);
+    }
+    std::string s;
+    for (auto& l : out) { s += l; s += "\r\n"; }
+    return writeAllBytes(path, s);
+}
 long long fileSizeOf(const wstring& path); // определена в блоке XML/сейвов ниже
 // Встроенный ddraw.dll (RCDATA из kds.rc, собирается из wrappers\ddraw.dll)
 bool getBundledDll(const void*& data, long long& size) {
@@ -1550,6 +1609,11 @@ wstring applyResolutionFor(const Profile& p) {
     std::string wh = std::to_string(W) + "x" + std::to_string(H);
     wstring summary = std::to_wstring(W) + L"×" + std::to_wstring(H);
     if (isUnityProfile(p)) {
+        // Unity не использует DDrawCompat: убираем старые FPS-ключи, если файл там остался
+        wstring exeDirPath = parentDir(p.dir + L"\\" + p.exeRel);
+        wstring ddcIni = exeDirPath + L"\\DDrawCompat.ini";
+        if (fileExists(ddcIni))
+            removeIniKeys(ddcIni, {"StatsHotKey", "StatsColumns", "StatsRows", "StatsPosX", "StatsPosY"});
         return summary + L": Unity-ремастер — разрешение задаётся в его собственных настройках (обычно уже во весь экран).";
     }
     wstring notes;
@@ -1609,14 +1673,28 @@ wstring applyResolutionFor(const Profile& p) {
     if (fileExists(ddraw)) {
         wstring ddcIni = exeDirPath + L"\\DDrawCompat.ini";
         backupOnce(ddcIni, bakBase, L"DDrawCompat.ini");
-        mergeKeyValues(ddcIni, {
+        std::vector<std::pair<std::string, std::string>> ddcEntries = {
             {"DisplayResolution", wh},
             {"DesktopResolution", wh},
             {"SupportedResolutions", "native, 640x480, 800x600, " + wh},
             {"FullscreenMode", "borderless"},
             {"DisplayAspectRatio", g.noBorders ? "display" : "app"},
             {"DisplayFilter", toUtf8(g.scaleFilter)},
-        }, false);
+        };
+        // FPS оверлей DDrawCompat: только режим разработчика, классическая сборка и галочка включена.
+        // Иначе (Unity / dev=false / галочка снята) старые Stats-ключи удаляются.
+        bool fpsOn = g.developerMode && !isUnityProfile(p) && g_goFps &&
+                     SendMessageW(g_goFps, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (fpsOn) {
+            ddcEntries.push_back({"StatsHotKey", "shift+f12"});
+            ddcEntries.push_back({"StatsColumns", "label, cur"});
+            ddcEntries.push_back({"StatsRows", "label, presentrate, fliprate"});
+            ddcEntries.push_back({"StatsPosX", "left"});
+            ddcEntries.push_back({"StatsPosY", "top"});
+        } else {
+            removeIniKeys(ddcIni, {"StatsHotKey", "StatsColumns", "StatsRows", "StatsPosX", "StatsPosY"});
+        }
+        mergeKeyValues(ddcIni, ddcEntries, true);
         notes += L"DDrawCompat.ini записан. ";
         // dgVoodoo.conf: рядом с exe или глобальный в %APPDATA% (папка dgVoodoo)
         wstring dgLocal = exeDirPath + L"\\dgVoodoo.conf";
@@ -1998,21 +2076,45 @@ bool parseZipEntries(const std::string& bytes, std::vector<ZipEntryInfo>& out);
 bool extractZipEntryData(const std::string& bytes, const ZipEntryInfo& e, std::string& outData);
 
 // Читаем folder из game.xml внутри gamedata.bnd (если на диске нет game.xml — моды/репаки/портативки)
+// Кэш папки сейва из gamedata.bnd по пути к bnd: валидируется размером/меткой времени,
+// поэтому автоматически сбрасывается при установке/откате модов или изменении файла.
+struct BndFolderCacheEntry { wstring folder; ULONGLONG size = 0; FILETIME mt{}; bool haveTime = false; };
+static std::unordered_map<wstring, BndFolderCacheEntry> g_bndFolderCache;
+
+static bool bndStamp(const wstring& path, ULONGLONG& size, FILETIME& mt) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    size = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
+    mt = fad.ftLastWriteTime;
+    return true;
+}
+
 static wstring folderFromBndGameXml(const Profile& p) {
     wstring bndPath = profileDataDir(p) + L"\\gamedata.bnd";
+    ULONGLONG sz = 0;
+    FILETIME mt{};
+    if (bndStamp(bndPath, sz, mt)) {
+        auto it = g_bndFolderCache.find(bndPath);
+        if (it != g_bndFolderCache.end() && it->second.size == sz && it->second.haveTime &&
+            CompareFileTime(&it->second.mt, &mt) == 0)
+            return it->second.folder;
+    }
     std::string bytes;
-    if (!readAllBytes(bndPath, bytes)) return L"";
+    if (!readAllBytes(bndPath, bytes)) { g_bndFolderCache.erase(bndPath); return L""; }
     std::vector<ZipEntryInfo> entries;
-    if (!parseZipEntries(bytes, entries)) return L"";
+    if (!parseZipEntries(bytes, entries)) { g_bndFolderCache.erase(bndPath); return L""; }
     for (auto& e : entries) {
         wstring wname(e.name.begin(), e.name.end());
         if (lower(wname) == L"game.xml") {
             std::string xmlData;
-            if (!extractZipEntryData(bytes, e, xmlData)) return L"";
+            if (!extractZipEntryData(bytes, e, xmlData)) { g_bndFolderCache.erase(bndPath); return L""; }
             wstring doc = decodeXmlBytes(xmlData);
-            return getAttrW(doc, L"appdata", L"folder");
+            wstring folder = getAttrW(doc, L"appdata", L"folder");
+            if (!folder.empty()) g_bndFolderCache[bndPath] = {folder, sz, mt, true};
+            return folder;
         }
     }
+    g_bndFolderCache.erase(bndPath);
     return L"";
 }
 
@@ -3640,9 +3742,9 @@ static void offerPendingRollback() {
 struct OverlaySize { int w, h, margin; };
 
 static OverlaySize overlaySizeFor(int screenW, int screenH) {
-    if (screenW <= 1024 || screenH <= 768) return { 150, 38, 12 };  // 800×600, 1024×768 и т.п.
-    if (screenW >= 1600 || screenH >= 1000) return { 190, 48, 12 }; // 1080p и выше
-    return { 168, 42, 12 };                                        // промежуточные (1280×800, 1440×900)
+    if (screenW <= 1024 || screenH <= 768) return { 176, 58, 12 };  // 800×600, 1024×768 и т.п.
+    if (screenW >= 1600 || screenH >= 1000) return { 200, 66, 12 }; // 1080p и выше
+    return { 188, 62, 12 };                                        // промежуточные (1280×800, 1440×900)
 }
 
 static void overlayUpdateFonts(int h) {
@@ -3699,8 +3801,96 @@ void overlayEnsureVisible(int screenW = 0, int screenH = 0) {
     g_ovLastScreenW = sw;
     g_ovLastScreenH = sh;
 }
+static int overlayLayoutButtons(HWND hwnd, int W, int H) {
+    int btnH = (std::max)(6, H / 4);          // высота кнопки
+    int btnGap = (std::max)(2, H / 20);       // зазор между кнопками
+    int pad = (std::max)(3, H / 12);
+    int totalBtnW = 4 * btnH + 3 * btnGap;    // кнопки квадратные
+    int startX = pad;
+    if (totalBtnW + 2 * pad > W) {
+        btnH = (std::max)(5, (W - 2 * pad - 3 * btnGap) / 4);
+        btnGap = (std::max)(1, H / 30);
+        totalBtnW = 4 * btnH + 3 * btnGap;
+        startX = pad;
+    }
+    int btnTop = H - btnH - pad;
+    int x = startX;
+    g_ovBtnRcPlayPause = { x, btnTop, x + btnH, btnTop + btnH };
+    x += btnH + btnGap;
+    g_ovBtnRcFinish = { x, btnTop, x + btnH, btnTop + btnH };
+    x += btnH + btnGap;
+    g_ovBtnRcReset = { x, btnTop, x + btnH, btnTop + btnH };
+    x += btnH + btnGap;
+    g_ovBtnRcMenu = { x, btnTop, x + btnH, btnTop + btnH };
+    return btnTop - pad; // нижняя граница области таймера/PB
+}
+
+static void overlayDrawButton(HDC hdc, RECT rc, const wchar_t* glyph, bool pressed, bool hover) {
+    HBRUSH bg = CreateSolidBrush(pressed ? RGB(90, 70, 40) : (hover ? RGB(40, 35, 30) : RGB(24, 22, 26)));
+    FillRect(hdc, &rc, bg);
+    DeleteObject(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, hover ? RGB(232, 182, 76) : RGB(90, 80, 70));
+    HGDIOBJ oP = SelectObject(hdc, pen);
+    HGDIOBJ oB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+    SelectObject(hdc, oP); SelectObject(hdc, oB);
+    DeleteObject(pen);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(235, 230, 220));
+    int fh = rc.bottom - rc.top;
+    HFONT f = CreateFontW(-(std::max)(7, fh * 3 / 4), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+    if (!f) f = CreateFontW(-(std::max)(7, fh * 3 / 4), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HGDIOBJ oldF = SelectObject(hdc, f);
+    DrawTextW(hdc, glyph, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, oldF);
+    DeleteObject(f);
+}
+
+// Финиш + сохранить PB (только явное действие игрока: F8 или кнопка PB/■)
+static void srFinishSavePB(HWND hwnd) {
+    if (!g_srRunning) return;
+    unsigned long long elapsed = srElapsed();
+    if (elapsed == 0) return;
+    Profile* p = activeProfile();
+    if (!p) return;
+    bool isNewPB = false, isNewRecord = false;
+    speedrunPbAdd(profileKey(p->dir), g_srCategory, elapsed, isNewPB, isNewRecord);
+    g_srNewPBFlash = isNewRecord;
+    g_srFlashTick = GetTickCount64();
+    g_srRunning = false;
+    g_srPaused = false;
+    g_srAccumMs = 0;
+    g_srStartTick = 0;
+    if (g_overlay) {
+        ShowWindow(g_overlay, SW_HIDE);
+        InvalidateRect(g_overlay, nullptr, FALSE);
+    }
+    wstring msg = L"Финиш: " + fmtSR(elapsed) + L"\r\n";
+    if (isNewRecord) msg += L"🏆 НОВЫЙ РЕКОРД!";
+    else if (g_srPBms > 0) {
+        long long diff = (long long)elapsed - (long long)g_srPBms;
+        wchar_t diffBuf[32];
+        if (diff < 0) swprintf_s(diffBuf, L"−%02llu:%02llu.%02llu к PB", (-diff) / 60000, ((-diff) % 60000) / 1000, ((-diff) % 1000) / 10);
+        else swprintf_s(diffBuf, L"+%02llu:%02llu.%02llu к PB", diff / 60000, (diff % 60000) / 1000, (diff % 1000) / 10);
+        msg += diffBuf;
+    } else {
+        msg += L"Первый PB сохранён.";
+    }
+    MessageBoxW(hwnd, msg.c_str(), L"Спидран — финиш", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+}
+
 LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_NCHITTEST) return HTCAPTION; // окно целиком — «заголовок»: тянется мышкой
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE; // клик по кнопкам не забирает фокус у игры
+    if (msg == WM_NCHITTEST) {
+        POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+        // внутри любой из 4 кнопок — HTCLIENT (클िक пройдёт к кнопке), иначе HTCAPTION (перетаскивание)
+        if (PtInRect(&g_ovBtnRcPlayPause, pt) || PtInRect(&g_ovBtnRcFinish, pt) ||
+            PtInRect(&g_ovBtnRcReset, pt) || PtInRect(&g_ovBtnRcMenu, pt))
+            return HTCLIENT;
+        return HTCAPTION;
+    }
     if (msg == WM_EXITSIZEMOVE) {
         RECT rc{};
         GetWindowRect(hwnd, &rc);
@@ -3724,6 +3914,42 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    if (msg == WM_MOUSEMOVE) {
+        POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+        auto inRc = [&](const RECT& rc) { return PtInRect(&rc, pt); };
+        bool hp = inRc(g_ovBtnRcPlayPause), hf = inRc(g_ovBtnRcFinish), hr = inRc(g_ovBtnRcReset), hm = inRc(g_ovBtnRcMenu);
+        if (hp != g_ovBtnHoverPlayPause || hf != g_ovBtnHoverFinish || hr != g_ovBtnHoverReset || hm != g_ovBtnHoverMenu) {
+            g_ovBtnHoverPlayPause = hp; g_ovBtnHoverFinish = hf; g_ovBtnHoverReset = hr; g_ovBtnHoverMenu = hm;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN) {
+        POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+        if (PtInRect(&g_ovBtnRcPlayPause, pt)) { g_ovBtnPressedPlayPause = true; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (PtInRect(&g_ovBtnRcFinish, pt)) { g_ovBtnPressedFinish = true; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (PtInRect(&g_ovBtnRcReset, pt)) { g_ovBtnPressedReset = true; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (PtInRect(&g_ovBtnRcMenu, pt)) { g_ovBtnPressedMenu = true; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        return 0;
+    }
+    if (msg == WM_LBUTTONUP) {
+        POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+        bool handled = false;
+        if (g_ovBtnPressedPlayPause && PtInRect(&g_ovBtnRcPlayPause, pt)) {
+            g_ovBtnPressedPlayPause = false; srTogglePause(); handled = true;
+        } else if (g_ovBtnPressedFinish && PtInRect(&g_ovBtnRcFinish, pt)) {
+            g_ovBtnPressedFinish = false; srFinishSavePB(hwnd); handled = true;
+        } else if (g_ovBtnPressedReset && PtInRect(&g_ovBtnRcReset, pt)) {
+            g_ovBtnPressedReset = false; srResetByHotkey(); handled = true;
+        } else if (g_ovBtnPressedMenu && PtInRect(&g_ovBtnRcMenu, pt)) {
+            g_ovBtnPressedMenu = false; SendMessageW(hwnd, WM_CONTEXTMENU, (WPARAM)hwnd, MAKELPARAM(0, 0)); handled = true;
+        }
+        if (!handled) {
+            g_ovBtnPressedPlayPause = g_ovBtnPressedFinish = g_ovBtnPressedReset = g_ovBtnPressedMenu = false;
+        }
+        if (handled) InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
     if (msg == WM_CONTEXTMENU) {
         // ПКМ на оверлее — меню спидрана
         HMENU hMenu = CreatePopupMenu();
@@ -3742,6 +3968,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         wstring deltaItem = g_srShowDelta ? L"Скрыть дельту к PB" : L"Показать дельту к PB";
         AppendMenuW(hMenu, MF_STRING, 300, deltaItem.c_str());
         AppendMenuW(hMenu, MF_STRING, 301, L"Таблица рекордов (PB)…");
+        AppendMenuW(hMenu, MF_STRING, 302, L"Финиш (записать PB) (F8)");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, 400, L"Прозрачность оверлея");
         AppendMenuW(hMenu, MF_STRING, 401, L"Сброс позиции оверлея");
@@ -3764,6 +3991,8 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (cmd == 301) {
             speedrunPbShowDialog(g_main);
+        } else if (cmd == 302) {
+            srFinishSavePB(hwnd);
         } else if (cmd == 400) {
             int cur = iniGetInt(L"Settings", L"OverlayAlpha", 210);
             int next = (cur >= 255) ? 50 : (cur >= 210) ? 160 : (cur >= 110) ? 210 : 255;
@@ -3826,7 +4055,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int line1Top = (std::max)(2, H / 16);
         int line1Bottom = line1Top + (int)lrintf(H * 0.56f);
         int line2Top = line1Bottom - 1;
-        int line2Bottom = H - (std::max)(2, H / 16);
+        int line2Bottom = overlayLayoutButtons(hwnd, W, H); // место под кнопки снизу
 
         HFONT fTimer = g_ovFontTimer ? g_ovFontTimer : g_fontBold;
         HFONT fSmall = g_ovFontSmall ? g_ovFontSmall : g_font;
@@ -3884,6 +4113,14 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT rR{ rightX, line2Top, W - pad + 2, line2Bottom };
             DrawTextW(hdc, rightText.c_str(), -1, &rR, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
+        // Кнопки оверлея (нижняя полошка), только в режиме разработчика
+        if (g.developerMode && g.speedrunEnabled) {
+            const wchar_t* playGlyph = g_srRunning && !g_srPaused ? L"⏸" : L"▶";
+            overlayDrawButton(hdc, g_ovBtnRcPlayPause, playGlyph, g_ovBtnPressedPlayPause, g_ovBtnHoverPlayPause);
+            overlayDrawButton(hdc, g_ovBtnRcFinish, L"■", g_ovBtnPressedFinish, g_ovBtnHoverFinish);
+            overlayDrawButton(hdc, g_ovBtnRcReset, L"↺", g_ovBtnPressedReset, g_ovBtnHoverReset);
+            overlayDrawButton(hdc, g_ovBtnRcMenu, L"≡", g_ovBtnPressedMenu, g_ovBtnHoverMenu);
+        }
         SelectObject(hdc, oldFont);
         EndPaint(hwnd, &ps);
         return 0;
@@ -3904,7 +4141,7 @@ void srArm() {
     g_srAccumMs = 0;
     g_srStartTick = 0;
     g_srNewPBFlash = false;
-    if (g_overlay && g.speedrunEnabled) {
+    if (g_overlay && g.developerMode && g.speedrunEnabled) {
         overlayEnsureVisible(); // игра могла уже сменить разрешение до старта спидран-сессии
         ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
         overlayKeepTopMost();
@@ -3912,7 +4149,6 @@ void srArm() {
     }
 }
 void srFinish() {
-    if (g_srRunning) srSavePBIfBest(srElapsed());
     g_srRunning = false;
     g_srPaused = false;
     g_srAccumMs = 0;
@@ -3926,11 +4162,9 @@ void srTogglePause() {
     else { g_srAccumMs += GetTickCount64() - g_srStartTick; g_srPaused = true; }
     if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
 }
-// F10: если время > 0 — фиксация забега и проверка PB, затем сброс в 00:00.0 (на паузе, оверлей видим)
+// F10: сброс на 00:00.0 без записи PB (на паузе, оверлей видим)
 void srResetByHotkey() {
     if (!g_srRunning) return;
-    unsigned long long elapsed = srElapsed();
-    if (elapsed > 0) srSavePBIfBest(elapsed);
     g_srAccumMs = 0;
     g_srStartTick = 0;
     g_srPaused = true;
@@ -3943,9 +4177,17 @@ void loadGameOptionsUi() {
     auto status = [](const wstring& s) { if (g_goStatus) SetWindowTextW(g_goStatus, s.c_str()); };
     Profile* p = activeProfile();
     if (!p) { status(L"Нет активной сборки."); return; }
-    if (isUnityProfile(*p)) { status(L"Unity-ремастер: gameoptions.xml нет — графика настраивается в самой игре."); return; }
+    if (isUnityProfile(*p)) { 
+        status(L"Unity-ремастер: gameoptions.xml нет — графика настраивается в самой игре."); 
+        if (g_goFps) EnableWindow(g_goFps, FALSE); 
+        return; 
+    }
     wstring path = findGameOptions(*p);
-    if (path.empty()) { status(L"gameoptions.xml не найден — запусти игру один раз, конфиг создастся в Документы\\JoWooD."); return; }
+    if (path.empty()) { 
+        if (g_goFps) EnableWindow(g_goFps, g.developerMode); 
+        status(L"gameoptions.xml не найден — запусти игру один раз, конфиг создастся в Документы\\JoWooD."); 
+        return; 
+    }
     wstring doc;
     if (!readWholeText(path, doc)) { status(L"Не удалось прочитать gameoptions.xml."); return; }
     auto getB = [&](const wchar_t* t, const wchar_t* a, bool dflt) {
@@ -3976,7 +4218,8 @@ void loadGameOptionsUi() {
     if (g_goMasterTrack) InvalidateRect(g_goMasterTrack, nullptr, FALSE);
     if (g_goMusicVal) SetWindowTextW(g_goMusicVal, std::to_wstring(music).c_str());
     if (g_goMasterVal) SetWindowTextW(g_goMasterVal, std::to_wstring(master).c_str());
-    status(L"Загружен: " + path);
+    status(L"Загружен: " + compactPathDisplay(path, 40));
+    if (g_goFps) EnableWindow(g_goFps, g.developerMode);
 }
 bool applyGameOptionsUi() {
     Profile* p = activeProfile();
@@ -6121,6 +6364,14 @@ void createSettingsPage(HWND p) {
         *outs[i] = mk(p, L"BUTTON", chkTexts[i], x, y, 380, 20, chkIds[i],
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     }
+    // Чекбокс FPS виден в режиме разработчика; активен для всех классических сборок,
+    // серым — только для Unity-ремастера (DDrawCompat работает лишь с DirectDraw)
+    if (g_goFps) {
+        ShowWindow(g_goFps, g.developerMode ? SW_SHOW : SW_HIDE);
+        SetWindowTextW(g_goFps, g.developerMode ? L"Показывать FPS (Shift+[Fn+]F12)" : L"Показывать FPS");
+        Profile* ap = activeProfile();
+        EnableWindow(g_goFps, ap && !isUnityProfile(*ap));
+    }
     g_goLogLogic = mk(p, L"BUTTON", L"loggamelogic", 24, 204, 190, 20, ID_GO_LOGLOGIC,
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     g_goLogPaint = mk(p, L"BUTTON", L"logpaintserver", 222, 204, 190, 20, ID_GO_LOGPAINT,
@@ -6607,6 +6858,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY:
         if (wp == 100) srTogglePause();
         else if (wp == 101) srResetByHotkey();
+        else if (wp == 102) srFinishSavePB(g_main); // F8: финиш + сохранить PB
         return 0;
     case WM_TIMER:
         if (wp == TIMER_ID && g_playing && g_hasProc) {
@@ -6762,10 +7014,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             saveData();
             // сразу показать/скрыть чекбокс спидрана на вкладке «Игра»
             if (g_chkSpeedrun) ShowWindow(g_chkSpeedrun, g.developerMode ? SW_SHOW : SW_HIDE);
+            // чекбокс FPS: виден в режиме разработчика; активен для классических сборок,
+            // серым только для Unity-ремастера (DDrawCompat работает лишь с DirectDraw)
+            if (g_goFps) {
+                ShowWindow(g_goFps, g.developerMode ? SW_SHOW : SW_HIDE);
+                SetWindowTextW(g_goFps, g.developerMode ? L"Показывать FPS (Shift+[Fn+]F12)" : L"Показывать FPS");
+                Profile* ap = activeProfile();
+                EnableWindow(g_goFps, ap && !isUnityProfile(*ap));
+            }
+            if (g.developerMode && g.speedrunEnabled) {
+                // включаем режим разработчика: хоткеи и (если игра уже запущена) сессия
+                RegisterHotKey(hwnd, 100, 0, VK_F9);
+                RegisterHotKey(hwnd, 101, 0, VK_F10);
+                RegisterHotKey(hwnd, 102, 0, VK_F8); // F8: финиш + сохранить PB
+                if (g_playing) srArm();
+            }
             if (!g.developerMode) {
                 // выключаем спидраны: снимаем хоткеи, закрываем оверлей
                 UnregisterHotKey(hwnd, 100);
                 UnregisterHotKey(hwnd, 101);
+                UnregisterHotKey(hwnd, 102);
                 srFinish();
             }
             return 0;
@@ -6817,10 +7085,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.speedrunEnabled) {
                 RegisterHotKey(hwnd, 100, 0, VK_F9);
                 RegisterHotKey(hwnd, 101, 0, VK_F10);
+                RegisterHotKey(hwnd, 102, 0, VK_F8); // F8: финиш + сохранить PB
                 if (g_playing) srArm();
             } else {
                 UnregisterHotKey(hwnd, 100);
                 UnregisterHotKey(hwnd, 101);
+                UnregisterHotKey(hwnd, 102);
                 srFinish();
             }
             return 0;
@@ -7765,7 +8035,31 @@ static void runTgaTest(const wchar_t* arg) {
 }
 
 // ----------------------------- точка входа -----------------------------
+// Профилирование старта: собираемся всегда, печатаем только с флагом --bench-startup
+static double g_benchT0;
+static bool g_benchActive;
+static void benchMark(const wchar_t* tag) {
+    if (!g_benchActive) return;
+    double t = (double)GetTickCount64();
+    double dt = t - g_benchT0;
+    g_benchT0 = t;
+    if (tag && *tag) {
+        wchar_t buf[256];
+        swprintf_s(buf, L"[bench] %-60ls %8.1f ms", tag, dt);
+        wprintf(L"%s", buf);
+        OutputDebugStringW(buf);
+        FILE* f = _wfopen(L"launcher-bench.txt", L"a");
+        if (f) { fwprintf(f, L"%s", buf); fclose(f); }
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
+    bool benchMode = (wcsstr(lpCmdLine, L"--bench-startup") != nullptr);
+    g_benchActive = benchMode;
+    if (benchMode) {
+        g_benchT0 = (double)GetTickCount64();
+        benchMark(L"wWinMain entry");
+    }
     {   // DPI awareness — первая строка wWinMain, до любых окон, шрифтов и чтения DPI
         HMODULE u = GetModuleHandleW(L"user32.dll");
         if (u) {
@@ -7813,6 +8107,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
             g_logoKds = loadImageFromResource(RES_LOGO_KDS);
             g_neighborIcon = loadImageFromResource(RES_NEIGHBOR_ICON);
         }
+benchMark(L"GdiplusStartup + loadImageFromResource (banner/logo/icon)");
     }
 
     INITCOMMONCONTROLSEX icc{};
@@ -7821,9 +8116,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     InitCommonControlsEx(&icc);
 
     loadData();
+benchMark(L"loadData() / read launcher.ini");
     for (int i = 0; i < 14; i++) EPISODES3[i] = EPISODES1[i];
     for (int i = 0; i < 14; i++) EPISODES3[14 + i] = EPISODES2[i];
     for (auto& pr : g.profiles) if (pr.part == 0 || (pr.part == 1 && isUnityProfile(pr))) pr.part = detectPart(pr);
+benchMark(L"detectPart() loop (isUnityProfile/folderFromBndGameXml)");
 
     // если профилей нет — попробовать папку самого лаунчера (exe часто копируют в папку игры)
     if (g.profiles.empty()) {
@@ -7850,6 +8147,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     g_bannerSubFont = CreateFontW(-SC(14), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                                   DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+benchMark(L"font creation (DEFAULT_GUI_FONT + Segoe UI/Georgia fonts)");
 
     g_brushLight = CreateSolidBrush(COL_LIGHT_PANEL);
     g_brushDark = CreateSolidBrush(COL_DARK_PANEL);
@@ -7902,6 +8200,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
     g_main = hwnd;
+benchMark(L"CreateWindowExW main window");
 
     g_tabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TCS_OWNERDRAWFIXED | TCS_FOCUSNEVER,
                               SC(8), SC(94), SC(856), SC(38), hwnd, (HMENU)(INT_PTR)ID_TAB, hInst, nullptr);
@@ -7921,15 +8220,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     createStatsPage(g_panels[2]);
     createAchPage(g_panels[3]);
     createSettingsPage(g_panels[4]);
+benchMark(L"create* pages (all tabs)");
 
-    saveData();
-    refreshAllLists();
-    fillEpisodeList();
-    refreshStatsLabels();
-    checkAchievements(false);
     applyTheme(g.darkTheme);
-    discordRequestUpdate();
-    g_discordThread = std::thread(discordWorker);
+    benchMark(L"applyTheme");
     DragAcceptFiles(hwnd, TRUE);
     {
         WNDCLASSW oc{};
@@ -7962,14 +8256,30 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         if (g.developerMode && g.speedrunEnabled) {
             RegisterHotKey(hwnd, 100, 0, VK_F9);
             RegisterHotKey(hwnd, 101, 0, VK_F10);
+            RegisterHotKey(hwnd, 102, 0, VK_F8); // F8: финиш + сохранить PB
         }
     }
+benchMark(L"overlay create + hotkeys");
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     showPage(0);
-    if (g.autoUpdateCheck) startUpdateCheck(false); // тихая проверка при запуске
+    benchMark(L"ShowWindow+UpdateWindow+showPage(0) [WINDOW VISIBLE]");
+
+    // Данные/списки — только после того, как окно уже на экране
     offerPendingRollback(); // мутатор челленджа, оставшийся от прошлого забега
+    refreshAllLists();
+    benchMark(L"refreshAllLists (after show)");
+    fillEpisodeList();
+    benchMark(L"fillEpisodeList (after show)");
+    refreshStatsLabels();
+    benchMark(L"refreshStatsLabels (after show)");
+    checkAchievements(false);
+    benchMark(L"checkAchievements (after show)");
+
+    // saveData + проверка обновлений + Discord IPC — через 1.5 с после показа
+    SetTimer(hwnd, 0x5150, 1500, nullptr);
+    benchMark(L"startup timer 1.5s (saveData/update/discord)");
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -8004,6 +8314,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
                 InvalidateRect(g_tabs, nullptr, TRUE);
                 UpdateWindow(g_tabs);
             }
+        }
+        if (msg.message == WM_TIMER && msg.wParam == 0x5150) {
+            KillTimer(hwnd, 0x5150);
+            g_benchT0 = (double)GetTickCount64();
+            saveData();
+            if (g.autoUpdateCheck) startUpdateCheck(false); // тихая проверка обновлений
+            discordRequestUpdate();
+            if (!g_discordThread.joinable()) g_discordThread = std::thread(discordWorker);
+            benchMark(L"timer 1.5s: saveData+update+discord");
+            continue;
         }
         if (!IsDialogMessageW(hwnd, &msg)) {
             TranslateMessage(&msg);
