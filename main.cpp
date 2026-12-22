@@ -52,7 +52,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.6"
+#define KDS_APP_VERSION L"1.0.7"
 
 using std::wstring;
 using std::vector;
@@ -304,6 +304,10 @@ static RECT SnowBannerRect() {
     r.top = SC(6);
     r.right = SC(6) + SC(856);
     r.bottom = SC(6) + SC(86);
+    if (g_main) {
+        RECT rc{};
+        if (GetClientRect(g_main, &rc) && rc.right > 0) r.right = rc.right - SC(6);
+    }
     return r;
 }
 
@@ -349,11 +353,16 @@ static void UpdateSnowflakes() {
         fl.y += fl.vy;
         fl.x += (int)(sinf(fl.phase) * fl.amp);
         fl.phase += 0.05f;
-        if (fl.y > br.bottom) {
-            fl.y = br.top + fl.r;
+        if (fl.y - fl.r >= br.bottom) {
+            // упала ниже баннера — плавно возвращаем наверх (за верхнюю кромку), а не копим внизу
+            fl.y = br.top - fl.r;
             fl.x = br.left + fl.r + rand() % std::max(1, bannerW - 2 * fl.r);
+            fl.phase = (float)(rand() % 1000) / 1000.0f * 6.283185307f;
         }
-        ClampSnowflake(fl, br);
+        const int minX = br.left + fl.r;
+        const int maxX = br.right - fl.r - 1;
+        if (maxX >= minX) fl.x = std::max(minX, std::min(maxX, fl.x));
+        else fl.x = (br.left + br.right) / 2;
     }
 }
 
@@ -362,9 +371,17 @@ static void DrawSnowflakes(HDC hdc, int W, int H) {
     if (g_snowflakes.empty()) return;
     const RECT br = SnowBannerRect();
     const int bannerTop = br.top;
+    int saved = SaveDC(hdc);
+    // Клип по закруглённому прямоугольнику баннера (радиус тот же, что в drawBanner):
+    // снежинки не вылезают за закруглённые углы рамки.
+    HRGN clip = CreateRoundRectRgn(br.left, br.top, br.right + 1, br.bottom + 1, SC(10) * 2, SC(10) * 2);
+    if (clip) {
+        ExtSelectClipRgn(hdc, clip, RGN_AND);
+        DeleteObject(clip);
+    }
     for (auto& fl : g_snowflakes) {
-        if (fl.y < bannerTop || fl.y >= br.bottom) continue;
-        if (fl.x < br.left || fl.x >= br.right) continue;
+        if (fl.y + fl.r < bannerTop || fl.y - fl.r >= br.bottom) continue;
+        if (fl.x + fl.r < br.left || fl.x - fl.r >= br.right) continue;
         HBRUSH brush = g.darkTheme ? g_snowBrushWhite : g_snowBrushBlue;
         HBRUSH oldBrush = (HBRUSH)SelectObject(hdc, brush);
         HPEN oldPen = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
@@ -375,6 +392,7 @@ static void DrawSnowflakes(HDC hdc, int W, int H) {
         SelectObject(hdc, oldPen);
         SelectObject(hdc, oldBrush);
     }
+    if (saved) RestoreDC(hdc, saved);
 }
 
 void freeBannerCache(); // forward — определение ниже, у drawBanner
@@ -608,7 +626,7 @@ static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wc
 }
 
 // HEAD-запрос к github.com/releases/latest с отключённым автoredirect.
-// Возвращает заголовок Location (например .../releases/tag/1.0.6) — тег свежего релиза.
+// Возвращает заголовок Location (например .../releases/tag/1.0.7) — тег свежего релиза.
 // GitHub без редиректа возвращает 302 + Location; с редиректом Location теряется (стало 200).
 static bool httpHeadLocation(const wstring& url, wstring& location, wstring& err) {
     HINTERNET sess = winHttpSession(30000);
@@ -720,7 +738,7 @@ static UpdateInfo checkUpdateInfo() {
     wstring location, headErr;
     const wstring latestUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/latest";
     if (httpHeadLocation(latestUrl, location, headErr)) {
-        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.6, и v1.0.6).
+        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.7, и v1.0.7).
         size_t pos = location.find(L"/releases/tag/");
         if (pos != wstring::npos) {
             size_t start = pos + 14; // длина "/releases/tag/"
@@ -4384,16 +4402,28 @@ void loadGameOptionsUi() {
     auto status = [](const wstring& s) { if (g_goStatus) SetWindowTextW(g_goStatus, s.c_str()); };
     Profile* p = activeProfile();
     if (!p) { status(L"Нет активной сборки."); return; }
-    if (isUnityProfile(*p)) { 
-        status(L"Unity-ремастер: gameoptions.xml нет — графика настраивается в самой игре."); 
-        if (g_goFps) EnableWindow(g_goFps, FALSE); 
-        return; 
+    if (isUnityProfile(*p)) {
+        // На Unity ползунки задизейблены (updateUnityControlsState), но подписи и бегунки
+        // должны показывать одно и то же значение — синхронизируем подписи с TBM_GETPOS.
+        status(L"Unity-ремастер: gameoptions.xml нет — графика настраивается в самой игре.");
+        if (g_goFps) EnableWindow(g_goFps, FALSE);
+        if (g_goMusicTrack && g_goMusicVal)
+            SetWindowTextW(g_goMusicVal, std::to_wstring((int)SendMessageW(g_goMusicTrack, TBM_GETPOS, 0, 0)).c_str());
+        if (g_goMasterTrack && g_goMasterVal)
+            SetWindowTextW(g_goMasterVal, std::to_wstring((int)SendMessageW(g_goMasterTrack, TBM_GETPOS, 0, 0)).c_str());
+        if (g_goMusicTrack) InvalidateRect(g_goMusicTrack, nullptr, FALSE);
+        if (g_goMasterTrack) InvalidateRect(g_goMasterTrack, nullptr, FALSE);
+        return;
     }
     wstring path = findGameOptions(*p);
-    if (path.empty()) { 
-        if (g_goFps) EnableWindow(g_goFps, g.developerMode); 
-        status(L"gameoptions.xml не найден — запусти игру один раз, конфиг создастся в Документы\\JoWooD."); 
-        return; 
+    if (path.empty()) {
+        if (g_goFps) EnableWindow(g_goFps, g.developerMode);
+        status(L"gameoptions.xml не найден — запусти игру один раз, конфиг создастся в Документы\\JoWooD.");
+        if (g_goMusicTrack && g_goMusicVal)
+            SetWindowTextW(g_goMusicVal, std::to_wstring((int)SendMessageW(g_goMusicTrack, TBM_GETPOS, 0, 0)).c_str());
+        if (g_goMasterTrack && g_goMasterVal)
+            SetWindowTextW(g_goMasterVal, std::to_wstring((int)SendMessageW(g_goMasterTrack, TBM_GETPOS, 0, 0)).c_str());
+        return;
     }
     wstring doc;
     if (!readWholeText(path, doc)) { status(L"Не удалось прочитать gameoptions.xml."); return; }
@@ -4419,10 +4449,17 @@ void loadGameOptionsUi() {
     }
     int music = std::clamp(parseIntStr(getAttrW(doc, L"sfx", L"musicvolume"), 64), 0, 100);
     int master = std::clamp(parseIntStr(getAttrW(doc, L"sfx", L"mastervolume"), 96), 0, 100);
-    if (g_goMusicTrack) SendMessageW(g_goMusicTrack, TBM_SETPOS, TRUE, music);
-    if (g_goMasterTrack) SendMessageW(g_goMasterTrack, TBM_SETPOS, TRUE, master);
-    if (g_goMusicTrack) InvalidateRect(g_goMusicTrack, nullptr, FALSE);
-    if (g_goMasterTrack) InvalidateRect(g_goMasterTrack, nullptr, FALSE);
+    // TBM_SETRANGE/TBM_SETPOS с fRedraw = TRUE — при каждом переключении сборки/профиля
+    if (g_goMusicTrack) {
+        SendMessageW(g_goMusicTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        SendMessageW(g_goMusicTrack, TBM_SETPOS, TRUE, music);
+        InvalidateRect(g_goMusicTrack, nullptr, FALSE);
+    }
+    if (g_goMasterTrack) {
+        SendMessageW(g_goMasterTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        SendMessageW(g_goMasterTrack, TBM_SETPOS, TRUE, master);
+        InvalidateRect(g_goMasterTrack, nullptr, FALSE);
+    }
     if (g_goMusicVal) SetWindowTextW(g_goMusicVal, std::to_wstring(music).c_str());
     if (g_goMasterVal) SetWindowTextW(g_goMasterVal, std::to_wstring(master).c_str());
     status(L"Загружен: " + compactPathDisplay(path, 40));
@@ -4656,71 +4693,99 @@ bool controlInsideCard(HWND ctl) {
     return false;
 }
 
-// ----------------------------- ползунки громкости (owner-draw в тёмной теме) -----------------------------
-static bool g_volSliderHover[2] = { false, false }; // 0 — музыка, 1 — звук
+// ----------------------------- ползунки (музыка/звук/эпизод: полная кастомная отрисовка) -----------------------------
+// ComCtl32 v5 (приложение не использует манифест v6) не присылает NM_CUSTOMDRAW для
+// msctls_trackbar32, поэтому полосу и бегунок рисуем сами в WM_PAINT/WM_PRINTCLIENT —
+// в обеих темах и в disabled-состоянии. Позиция бегунка всегда берётся из TBM_GETPOS.
+static bool g_trackHover[3] = { false, false, false }; // 0 — музыка, 1 — звук, 2 — эпизод
 
-static int volSliderIndex(HWND h) {
+static int trackIndex(HWND h) {
     if (h == g_goMusicTrack) return 0;
     if (h == g_goMasterTrack) return 1;
+    if (h == g_epTrack) return 2;
     return -1;
 }
 
-// Тёмная тема: отключаем системную (светлую) отрисовку UxTheme; светлая — тема по умолчанию.
-static void themeVolumeSlider(HWND h, bool dark) {
-    if (!h) return;
-    if (dark) SetWindowTheme(h, L"", L"");
-    else SetWindowTheme(h, nullptr, nullptr);
-    InvalidateRect(h, nullptr, TRUE);
+struct TrackPalette {
+    COLORREF bg, groove, grooveBorder, fill, fillBorder, thumb, thumbBorder, grip;
+};
+
+static TrackPalette trackPalette(HWND hwnd, bool hot) {
+    bool disabled = !IsWindowEnabled(hwnd);
+    bool card = controlInsideCard(hwnd);
+    TrackPalette p{};
+    if (g.darkTheme) {
+        p.bg = disabled ? RGB(42, 42, 48) : (card ? COL_DARK_CARD : COL_DARK_PANEL);
+        if (disabled) {
+            p.groove = RGB(48, 48, 55); p.grooveBorder = RGB(70, 70, 80);
+            p.fill = RGB(116, 78, 44); p.fillBorder = RGB(140, 100, 60);
+            p.thumb = RGB(54, 54, 62); p.thumbBorder = RGB(96, 96, 108); p.grip = RGB(96, 96, 108);
+        } else {
+            p.groove = RGB(42, 42, 50); p.grooveBorder = RGB(64, 64, 76);
+            p.fill = RGB(176, 98, 40); p.fillBorder = RGB(206, 124, 52);
+            p.thumb = hot ? RGB(82, 82, 96) : RGB(68, 68, 80);
+            p.thumbBorder = hot ? RGB(226, 140, 60) : RGB(102, 102, 117);
+            p.grip = hot ? RGB(235, 205, 175) : RGB(140, 140, 156);
+        }
+    } else {
+        if (disabled) {
+            p.bg = RGB(232, 224, 205);
+            p.groove = RGB(222, 212, 192); p.grooveBorder = RGB(200, 186, 160);
+            p.fill = RGB(226, 196, 160); p.fillBorder = RGB(180, 150, 110);
+            p.thumb = RGB(232, 224, 205); p.thumbBorder = RGB(180, 150, 110); p.grip = RGB(170, 150, 120);
+        } else {
+            p.bg = card ? COL_LIGHT_CARD : COL_LIGHT_PANEL;
+            p.groove = RGB(226, 216, 196); p.grooveBorder = RGB(196, 180, 150);
+            p.fill = RGB(240, 178, 108); p.fillBorder = COL_ACCENT;
+            p.thumb = hot ? RGB(255, 255, 255) : RGB(252, 247, 236);
+            p.thumbBorder = hot ? COL_ACCENT : RGB(176, 160, 130);
+            p.grip = hot ? RGB(204, 110, 26) : RGB(150, 130, 100);
+        }
+    }
+    return p;
 }
 
-// Ползунок целиком рисуем сами в WM_PAINT (как чекбоксы/кнопки): нативный трекбар в тёмной теме
-// без UxTheme при частичных перерисовках (hover, TBM_SETPOS) шлёт неполные NM_CUSTOMDRAW,
-// поэтому его отрисовку не используем. Геометрию канала и бегунка берём у самого трекбара.
-static void paintVolumeSlider(HWND hwnd, HDC hdc) {
-    int idx = volSliderIndex(hwnd);
-    // Трекбар при смене позиции инвалидирует только области старого и нового бегунка —
-    // если позиция изменилась с прошлой отрисовки, заказываем полную перерисовку ползунка.
-    int pos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
-    static int lastPos[2] = { -1, -1 };
-    if (idx >= 0 && lastPos[idx] != pos) {
-        lastPos[idx] = pos;
-        InvalidateRect(hwnd, nullptr, FALSE);
-    }
+// Полная отрисовка трекбара по реальному TBM_GETPOS (не зависит от внутренней геометрии
+// comctl32 и от того, включена ли системная тема): желобок, заполнение, бегунок, насечка.
+static void paintTrackbar(HWND hwnd, HDC hdc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    int idx = trackIndex(hwnd);
+    bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    bool hot = enabled && ((idx >= 0 && g_trackHover[idx]) || GetFocus() == hwnd);
+    TrackPalette pal = trackPalette(hwnd, hot);
 
-    RECT crc{};
-    GetClientRect(hwnd, &crc);
-    HBRUSH bg = CreateSolidBrush(controlInsideCard(hwnd) ? COL_DARK_CARD : COL_DARK_PANEL);
-    FillRect(hdc, &crc, bg);
+    HBRUSH bg = CreateSolidBrush(pal.bg);
+    FillRect(hdc, &rc, bg);
     DeleteObject(bg);
 
-    RECT ch{};
-    SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
-    if (ch.right <= ch.left) {
-        ch.left = SC(8); ch.right = crc.right - SC(8);
-        ch.top = SC(10); ch.bottom = SC(14);
-    }
-    RECT th{};
-    SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
-    if (th.right <= th.left) {
-        // запасной расчёт, если трекбар ещё не вернул прямоугольник бегунка
-        int mn = (int)SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
-        int mx = (int)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
-        int pos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
-        int tw = SC(11);
-        int travel = (ch.right - ch.left) - tw;
-        int x = ch.left + (mx > mn ? (int)((long long)travel * (pos - mn) / (mx - mn)) : 0);
-        th.left = x; th.right = x + tw; th.top = SC(2); th.bottom = SC(24);
-    }
+    int mn = (int)SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
+    int mx = (int)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+    int pos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+    if (mx < mn) { int t = mn; mn = mx; mx = t; }
+    int span = mx > mn ? mx - mn : 1;
+    int t = std::clamp(pos, mn, mx) - mn;
 
-    // желобок: высота SC(5) по центру канала, фон #2A2A32, граница #40404C, скруглённый
-    int grooveH = SC(5);
-    int cy = (ch.top + ch.bottom) / 2;
-    RECT groove{ ch.left, cy - grooveH / 2, ch.right, cy - grooveH / 2 + grooveH };
-    if (groove.bottom <= groove.top) groove.bottom = groove.top + 1;
+    int cy = h / 2;
+    int grooveH = (std::max)(SC(4), SC(5));
+    RECT groove{ SC(2), cy - grooveH / 2, w - SC(2), cy - grooveH / 2 + grooveH };
+    if (groove.right <= groove.left) groove.right = groove.left + 1;
+
+    int thumbW = (std::max)(SC(10), 6);
+    int thumbH = (std::min)(h - SC(2), SC(15));
+    if (thumbH < 8) thumbH = h;
+    int pad = (std::max)(2, thumbW / 2 + SC(1));
+    int travel = w - 2 * pad;
+    if (travel < 1) travel = 1;
+    int centerX = pad + (int)((long long)travel * t / span);
+
+    // желобок: высота SC(5) по центру, скруглённый
     int pill = grooveH;
     {
-        HBRUSH br = CreateSolidBrush(RGB(42, 42, 50));
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(64, 64, 76));
+        HBRUSH br = CreateSolidBrush(pal.groove);
+        HPEN pen = CreatePen(PS_SOLID, 1, pal.grooveBorder);
         HGDIOBJ oB = SelectObject(hdc, br);
         HGDIOBJ oP = SelectObject(hdc, pen);
         RoundRect(hdc, groove.left, groove.top, groove.right, groove.bottom, pill, pill);
@@ -4730,105 +4795,126 @@ static void paintVolumeSlider(HWND hwnd, HDC hdc) {
         DeleteObject(pen);
     }
 
-    // заполненная часть слева от бегунка — приглушённый оранжевый акцент;
-    // правый конец уходит под бегунок, поэтому обрезка по региону не нужна
-    int fillRight = (th.left + th.right) / 2;
-    if (fillRight > groove.left) {
-        int fr = (std::min)(fillRight + pill, (int)groove.right);
-        HBRUSH abr = CreateSolidBrush(RGB(176, 98, 40));
-        HPEN apen = CreatePen(PS_SOLID, 1, RGB(206, 124, 52));
-        HGDIOBJ oB = SelectObject(hdc, abr);
-        HGDIOBJ oP = SelectObject(hdc, apen);
+    // заполненная часть слева от бегунка (оранжевый акцент)
+    if (centerX > groove.left) {
+        int fr = (std::min)(centerX + pill, (int)groove.right);
+        HBRUSH br = CreateSolidBrush(pal.fill);
+        HPEN pen = CreatePen(PS_SOLID, 1, pal.fillBorder);
+        HGDIOBJ oB = SelectObject(hdc, br);
+        HGDIOBJ oP = SelectObject(hdc, pen);
         RoundRect(hdc, groove.left, groove.top, fr, groove.bottom, pill, pill);
         SelectObject(hdc, oB);
         SelectObject(hdc, oP);
-        DeleteObject(abr);
-        DeleteObject(apen);
+        DeleteObject(br);
+        DeleteObject(pen);
     }
 
-    // бегунок: фон #444450, при наведении/фокусе #525260; рамка #666675 / мягкая оранжевая
-    bool hot = (idx >= 0 && g_volSliderHover[idx]) || GetFocus() == hwnd;
-    COLORREF tFill = hot ? RGB(82, 82, 96) : RGB(68, 68, 80);
-    COLORREF tBorder = hot ? RGB(226, 140, 60) : RGB(102, 102, 117);
-    int rad = SC(6); // диаметр угла 6 px = радиус 3 px
+    // бегунок: позиция — строго из TBM_GETPOS (disabled на Unity — приглушённые цвета)
+    int rad = SC(6);
+    int tx = centerX - thumbW / 2;
+    int ty = cy - thumbH / 2;
     {
-        HBRUSH tbr = CreateSolidBrush(tFill);
-        HPEN tpen = CreatePen(PS_SOLID, 1, tBorder);
-        HGDIOBJ oB = SelectObject(hdc, tbr);
-        HGDIOBJ oP = SelectObject(hdc, tpen);
-        RoundRect(hdc, th.left, th.top, th.right, th.bottom, rad, rad);
+        HBRUSH br = CreateSolidBrush(pal.thumb);
+        HPEN pen = CreatePen(PS_SOLID, 1, pal.thumbBorder);
+        HGDIOBJ oB = SelectObject(hdc, br);
+        HGDIOBJ oP = SelectObject(hdc, pen);
+        RoundRect(hdc, tx, ty, tx + thumbW, ty + thumbH, rad, rad);
         SelectObject(hdc, oB);
         SelectObject(hdc, oP);
-        DeleteObject(tbr);
-        DeleteObject(tpen);
+        DeleteObject(br);
+        DeleteObject(pen);
     }
     // короткая вертикальная насечка по центру бегунка
-    int cx = (th.left + th.right) / 2;
-    int cy2 = (th.top + th.bottom) / 2;
     int half = SC(4);
     {
-        HPEN grip = CreatePen(PS_SOLID, (std::max)(1, SC(1)), hot ? RGB(235, 205, 175) : RGB(140, 140, 156));
+        HPEN grip = CreatePen(PS_SOLID, (std::max)(1, SC(1)), pal.grip);
         HGDIOBJ oG = SelectObject(hdc, grip);
-        MoveToEx(hdc, cx, cy2 - half, nullptr);
-        LineTo(hdc, cx, cy2 + half);
+        MoveToEx(hdc, centerX, cy - half, nullptr);
+        LineTo(hdc, centerX, cy + half);
         SelectObject(hdc, oG);
         DeleteObject(grip);
     }
 }
 
 LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    int idx = volSliderIndex(hwnd);
+    int idx = trackIndex(hwnd);
     if (idx >= 0) {
         switch (msg) {
         case WM_NCDESTROY:
             RemoveWindowSubclass(hwnd, SliderSubclassProc, 0x51D1);
-            g_volSliderHover[idx] = false;
+            g_trackHover[idx] = false;
             return DefSubclassProc(hwnd, msg, wp, lp);
         case WM_ERASEBKGND:
-            if (g.darkTheme) return 1; // фон рисуем сами в WM_PAINT
-            break;
-        case WM_PAINT:
-            if (g.darkTheme) {
-                PAINTSTRUCT ps{};
-                HDC hdc = BeginPaint(hwnd, &ps);
-                paintVolumeSlider(hwnd, hdc);
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
-            break; // светлая тема — системная (темизированная) отрисовка трекбара
+            return 1; // фон заливаем сами в WM_PAINT (без белых вспышек)
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            paintTrackbar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
         case WM_PRINTCLIENT:
-            if (g.darkTheme) { paintVolumeSlider(hwnd, (HDC)wp); return 0; }
-            break;
+            paintTrackbar(hwnd, (HDC)wp);
+            return 0;
         case WM_MOUSEMOVE:
-            if (!g_volSliderHover[idx]) {
-                g_volSliderHover[idx] = true;
+            if (!g_trackHover[idx]) {
+                g_trackHover[idx] = true;
                 TRACKMOUSEEVENT tme{};
                 tme.cbSize = sizeof(tme);
                 tme.dwFlags = TME_LEAVE;
                 tme.hwndTrack = hwnd;
                 TrackMouseEvent(&tme);
-                InvalidateRect(hwnd, nullptr, FALSE);
             }
             break;
         case WM_MOUSELEAVE:
-            g_volSliderHover[idx] = false;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            g_trackHover[idx] = false;
             break;
-        case WM_SETFOCUS:
-        case WM_KILLFOCUS:
+        case WM_MOUSEWHEEL:
+            // comctl32 v5 не крутит трекбар колесом — делаем это сами и уведомляем родителя
+            if (IsWindowEnabled(hwnd)) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                if (delta != 0) {
+                    int mn = (int)SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
+                    int mx = (int)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+                    int pos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+                    int step = delta > 0 ? 1 : -1;
+                    int np = std::clamp(pos + step, (std::min)(mn, mx), (std::max)(mn, mx));
+                    if (np != pos) {
+                        SendMessageW(hwnd, TBM_SETPOS, TRUE, np);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        HWND par = GetParent(hwnd);
+                        if (par) SendMessageW(par, WM_HSCROLL, MAKEWPARAM(TB_THUMBPOSITION, np), (LPARAM)hwnd);
+                    }
+                }
+                return 0;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    LRESULT res = DefSubclassProc(hwnd, msg, wp, lp);
+    // Бегунок перерисовываем ПОЛНОСТЬЮ после обработки: мышь/клавиатура, TBM_SETPOS, EnableWindow.
+    if (idx >= 0) {
+        switch (msg) {
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
-        case WM_CAPTURECHANGED:
+        case WM_MOUSEMOVE:
+        case WM_MOUSELEAVE:
         case WM_KEYDOWN:
         case WM_KEYUP:
-            // только перерисовка бегунка; обработку мыши/клавиатуры не перехватываем
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_CAPTURECHANGED:
+        case WM_ENABLE:
+        case TBM_SETPOS:
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
         default:
             break;
         }
     }
-    return DefSubclassProc(hwnd, msg, wp, lp);
+    return res;
 }
 
 // Прогресс-бар: отключаем систему и красим сами (оранжевый акцент темы)
@@ -4871,10 +4957,9 @@ BOOL CALLBACK EnumThemeProc(HWND h, LPARAM lp) {
     } else if (lstrcmpW(cls, L"ComboBox") == 0) {
         themeComboBox(h, dark);
     } else if (lstrcmpW(cls, L"msctls_trackbar32") == 0) {
-        if (h == g_goMusicTrack || h == g_goMasterTrack)
-            themeVolumeSlider(h, dark); // тёмная: без UxTheme; светлая: тема по умолчанию
-        else
-            SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+        // все трекбары (громкость и эпизод) рисуем сами в WM_PAINT — системную тему отключаем
+        SetWindowTheme(h, L"", L"");
+        InvalidateRect(h, nullptr, TRUE);
     } else if (lstrcmpW(cls, L"SysTabControl32") == 0 ||
                lstrcmpW(cls, L"Edit") == 0 || lstrcmpW(cls, L"ListBox") == 0) {
         SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
@@ -5827,8 +5912,9 @@ void refreshStatsLabels() {
                                       std::to_wstring(eps[g_selEp].tricks) + L" пакостей").c_str());
         }
         if (g_epTrack) {
-            SendMessageW(g_epTrack, TBM_SETRANGEMAX, TRUE, eps[g_selEp].tricks);
+            SendMessageW(g_epTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, eps[g_selEp].tricks));
             SendMessageW(g_epTrack, TBM_SETPOS, TRUE, done[g_selEp]);
+            InvalidateRect(g_epTrack, nullptr, FALSE);
         }
     }
     discordRequestUpdate();
@@ -5867,6 +5953,13 @@ static void updateUnityControlsState() {
     en(g_mutAngryCombo);
     en(g_mutApplyBtn);
     en(g_mutRollbackBtn);
+    // Громкость: на Unity-ремастере gameoptions.xml не применим — ползунки и подписи неактивны
+    en(g_goMusicTrack);
+    en(g_goMasterTrack);
+    en(g_goMusicVal);
+    en(g_goMasterVal);
+    if (g_goMusicTrack) InvalidateRect(g_goMusicTrack, nullptr, FALSE);
+    if (g_goMasterTrack) InvalidateRect(g_goMasterTrack, nullptr, FALSE);
 }
 
 // Быстрая (без MessageBox) проверка: зашифрован ли userdata.ngh форматом Steam/GOG NFH1.
@@ -6182,6 +6275,9 @@ void createStatsPage(HWND p) {
     g_epTrack = mk(p, TRACKBAR_CLASSW, L"", 24, 304, 520, 24, ID_EPTRACK,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS);
     SendMessageW(g_epTrack, TBM_SETTICFREQ, 1, 0);
+    SendMessageW(g_epTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, 0));
+    SendMessageW(g_epTrack, TBM_SETPOS, TRUE, 0);
+    SetWindowSubclass(g_epTrack, SliderSubclassProc, 0x51D1, 0);
     mkButton(p, L"−", 556, 304, 36, 26, ID_EPMINUS);
     mkButton(p, L"+", 598, 304, 36, 26, ID_EPPLUS);
     mkButton(p, L"100% зрителей", 642, 302, 170, 28, ID_EP100);
@@ -6586,8 +6682,8 @@ void createSettingsPage(HWND p) {
     mkStatic(p, L"Громкость музыки:", 24, 226, 170, 20);
     g_goMusicTrack = mk(p, TRACKBAR_CLASSW, L"", 200, 226, 300, 22, ID_GO_MUSIC,
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS);
-    SendMessageW(g_goMusicTrack, TBM_SETRANGEMIN, FALSE, 0);
-    SendMessageW(g_goMusicTrack, TBM_SETRANGEMAX, TRUE, 100);
+    SendMessageW(g_goMusicTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_goMusicTrack, TBM_SETPOS, TRUE, 64);
     SetWindowSubclass(g_goMusicTrack, SliderSubclassProc, 0x51D1, 0);
     g_goMusicVal = mkStatic(p, L"64", 510, 228, 50, 20);
     mkStatic(p, L"Глубина цвета:", 600, 232, 120, 20);
@@ -6598,8 +6694,8 @@ void createSettingsPage(HWND p) {
     mkStatic(p, L"Громкость звука:", 24, 250, 170, 20);
     g_goMasterTrack = mk(p, TRACKBAR_CLASSW, L"", 200, 250, 300, 22, ID_GO_MASTER,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS);
-    SendMessageW(g_goMasterTrack, TBM_SETRANGEMIN, FALSE, 0);
-    SendMessageW(g_goMasterTrack, TBM_SETRANGEMAX, TRUE, 100);
+    SendMessageW(g_goMasterTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_goMasterTrack, TBM_SETPOS, TRUE, 96);
     SetWindowSubclass(g_goMasterTrack, SliderSubclassProc, 0x51D1, 0);
     g_goMasterVal = mkStatic(p, L"96", 510, 252, 50, 20);
     mkButton(p, L"Применить к активной сборке", 24, 276, 210, 22, ID_GO_APPLY);
@@ -6953,11 +7049,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return (LRESULT)(g.darkTheme ? g_brushDark : g_brushLight);
         }
         bool inCard = controlInsideCard((HWND)lp);
+        bool dimLabel = ((HWND)lp == g_goMusicVal || (HWND)lp == g_goMasterVal) && !IsWindowEnabled((HWND)lp);
         if (g.darkTheme) {
-            SetTextColor(hdc, COL_DARK_TEXT);
+            SetTextColor(hdc, dimLabel ? RGB(140, 140, 150) : COL_DARK_TEXT);
             return (LRESULT)(inCard ? g_brushCardDark : g_brushDark);
         }
-        SetTextColor(hdc, RGB(42, 33, 19));
+        SetTextColor(hdc, dimLabel ? RGB(150, 140, 120) : RGB(42, 33, 19));
         return (LRESULT)(inCard ? g_brushCardLight : g_brushLight);
     }
     case WM_CTLCOLORBTN: {
@@ -7201,19 +7298,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_HSCROLL: {
-        if ((HWND)lp == g_goMusicTrack && g_goMusicVal) {
-            SetWindowTextW(g_goMusicVal, std::to_wstring((int)SendMessageW(g_goMusicTrack, TBM_GETPOS, 0, 0)).c_str());
+        HWND tb = (HWND)lp;
+        if (tb == g_goMusicTrack) {
+            if (g_goMusicVal) SetWindowTextW(g_goMusicVal, std::to_wstring((int)SendMessageW(g_goMusicTrack, TBM_GETPOS, 0, 0)).c_str());
+            InvalidateRect(g_goMusicTrack, nullptr, FALSE);
             return 0;
         }
-        if ((HWND)lp == g_goMasterTrack && g_goMasterVal) {
-            SetWindowTextW(g_goMasterVal, std::to_wstring((int)SendMessageW(g_goMasterTrack, TBM_GETPOS, 0, 0)).c_str());
+        if (tb == g_goMasterTrack) {
+            if (g_goMasterVal) SetWindowTextW(g_goMasterVal, std::to_wstring((int)SendMessageW(g_goMasterTrack, TBM_GETPOS, 0, 0)).c_str());
+            InvalidateRect(g_goMasterTrack, nullptr, FALSE);
             return 0;
         }
-        if ((HWND)lp == g_epTrack) {
+        if (tb == g_epTrack) {
             int pos = (int)SendMessageW(g_epTrack, TBM_GETPOS, 0, 0);
+            int code = LOWORD(wp);
             g.epDone[g_selEp] = pos;
-            saveData(); fillEpisodeRow(g_selEp); refreshStatsLabels();
-            if (LOWORD(wp) == TB_THUMBPOSITION) checkAchievements(true);
+            fillEpisodeRow(g_selEp);
+            refreshStatsLabels();
+            InvalidateRect(g_epTrack, nullptr, FALSE);
+            // во время перетаскивания не пишем ini на каждый пиксель — сохраняем по завершении
+            if (code != TB_THUMBTRACK) saveData();
+            if (code == TB_THUMBPOSITION || code == TB_ENDTRACK) checkAchievements(true);
         }
         return 0;
     }
@@ -8499,6 +8604,7 @@ benchMark(L"CreateWindowExW main window");
     createStatsPage(g_panels[2]);
     createAchPage(g_panels[3]);
     createSettingsPage(g_panels[4]);
+    updateUnityControlsState(); // ползунки/чекбоксы должны быть неактивны, если стартовая сборка — Unity
 benchMark(L"create* pages (all tabs)");
 
 // Новогодний снег: запускаем таймер сразу, если галочка уже включена в ini
