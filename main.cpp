@@ -52,7 +52,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.7"
+#define KDS_APP_VERSION L"1.0.8"
 
 using std::wstring;
 using std::vector;
@@ -626,7 +626,7 @@ static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wc
 }
 
 // HEAD-запрос к github.com/releases/latest с отключённым автoredirect.
-// Возвращает заголовок Location (например .../releases/tag/1.0.7) — тег свежего релиза.
+// Возвращает заголовок Location (например .../releases/tag/1.0.8) — тег свежего релиза.
 // GitHub без редиректа возвращает 302 + Location; с редиректом Location теряется (стало 200).
 static bool httpHeadLocation(const wstring& url, wstring& location, wstring& err) {
     HINTERNET sess = winHttpSession(30000);
@@ -738,7 +738,7 @@ static UpdateInfo checkUpdateInfo() {
     wstring location, headErr;
     const wstring latestUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/latest";
     if (httpHeadLocation(latestUrl, location, headErr)) {
-        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.7, и v1.0.7).
+        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.8, и v1.0.8).
         size_t pos = location.find(L"/releases/tag/");
         if (pos != wstring::npos) {
             size_t start = pos + 14; // длина "/releases/tag/"
@@ -843,6 +843,17 @@ static void applyDwmDarkMode(HWND h, bool dark) {
     BOOL v = dark ? TRUE : FALSE;
     if (g_dwmSetAttr(h, 20, &v, sizeof(v)) != S_OK)
         g_dwmSetAttr(h, 19, &v, sizeof(v));
+    if (!IsWindowVisible(h)) return;
+    // На Win10 после DwmSetWindowAttribute заголовок обновляется с задержкой (до клика мимо окна):
+    // форсируем перерисовку неклиентской рамки и сбрасываем ожидание DWM.
+    SetWindowPos(h, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RedrawWindow(h, nullptr, nullptr,
+        RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    // Провоцируем перерисовку заголовка (состояние активности не подменяем)
+    SendMessageW(h, WM_NCACTIVATE, FALSE, 0);
+    SendMessageW(h, WM_NCACTIVATE, (GetForegroundWindow() == h) ? TRUE : FALSE, 0);
+    DwmFlush();
 }
 
 static void setWindowThemeSafe(HWND h, const wchar_t* theme, const wchar_t* attr) {
@@ -2828,11 +2839,7 @@ static bool tgaLoadCurrent() {
 LRESULT CALLBACK TgaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        if (g.darkTheme) {
-            BOOL v = TRUE;
-            if (FAILED(DwmSetWindowAttribute(hwnd, 20, &v, sizeof(v))))
-                DwmSetWindowAttribute(hwnd, 19, &v, sizeof(v));
-        }
+        applyDwmDarkMode(hwnd, g.darkTheme);
         // кнопки навигации
         mkButton(hwnd, L"Пред.", 12, SC(44), 70, 30, 2001);
         mkButton(hwnd, L"След.", 92, SC(44), 70, 30, 2002);
@@ -3013,11 +3020,7 @@ static std::wstring g_fcReport;
 LRESULT CALLBACK FileCheckWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        if (g.darkTheme) {
-            BOOL v = TRUE;
-            if (FAILED(DwmSetWindowAttribute(hwnd, 20, &v, sizeof(v))))
-                DwmSetWindowAttribute(hwnd, 19, &v, sizeof(v));
-        }
+        applyDwmDarkMode(hwnd, g.darkTheme);
         CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_fcReport.c_str(),
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
             SC(12), SC(12), SC(560), SC(260), hwnd, (HMENU)(INT_PTR)3001, GetModuleHandleW(nullptr), nullptr);
@@ -3847,12 +3850,8 @@ void speedrunPbShowDialog(HWND owner) {
     g_pbDlg = CreateWindowExW(WS_EX_OVERLAPPEDWINDOW, L"KDS PbDlg", L"Таблица рекордов (PB)",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, SC(620), SC(400), owner, nullptr, GetModuleHandleW(nullptr), nullptr);
-    // DWM immersive dark mode для заголовка окна (как в главном окне)
-    if (g.darkTheme) {
-        BOOL v = TRUE;
-        if (FAILED(DwmSetWindowAttribute(g_pbDlg, 20, &v, sizeof(v))))
-            DwmSetWindowAttribute(g_pbDlg, 19, &v, sizeof(v));
-    }
+    // DWM immersive dark mode + мгновенная перерисовка рамки (как в главном окне)
+    applyDwmDarkMode(g_pbDlg, g.darkTheme);
     ShowWindow(g_pbDlg, SW_SHOW);
 }
 // --------
@@ -4983,24 +4982,24 @@ void applyTheme(bool dark) {
             SetClassLongPtrW(g_tabs, GCLP_HBRBACKGROUND, (LONG_PTR)g_panelBrush);
             InvalidateRect(g_tabs, nullptr, TRUE);
         }
-        BOOL v = dark ? TRUE : FALSE;
-        // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2009+/11), запасной вариант 19
-        if (FAILED(DwmSetWindowAttribute(g_main, 20, &v, sizeof(v))))
-            DwmSetWindowAttribute(g_main, 19, &v, sizeof(v));
+        applyDwmDarkMode(g_main, dark); // DWM-атрибут + принудительная перерисовка рамки
         EnumChildWindows(g_main, EnumThemeProc, dark ? 1 : 0);
         EnumChildWindows(g_main, EnumComboThemeProc, dark ? 1 : 0);
         RedrawWindow(g_main, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
-    // вспомогательные окна (отчёт файлов, превью loading.tga) перекрашиваем тоже
+    // вспомогательные окна (отчёт файлов, превью loading.tga, таблица PB) перекрашиваем тоже
     if (g_fcDlg) {
         SetClassLongPtrW(g_fcDlg, GCLP_HBRBACKGROUND, (LONG_PTR)(dark ? g_brushDark : g_brushLight));
+        applyDwmDarkMode(g_fcDlg, dark);
         RedrawWindow(g_fcDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     if (g_tgaDlg) {
         SetClassLongPtrW(g_tgaDlg, GCLP_HBRBACKGROUND, (LONG_PTR)(dark ? g_brushDark : g_brushLight));
+        applyDwmDarkMode(g_tgaDlg, dark);
         RedrawWindow(g_tgaDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
+    if (g_pbDlg) applyDwmDarkMode(g_pbDlg, dark);
 }
 
 // ----------------------------- достижения -----------------------------
@@ -6142,9 +6141,10 @@ static LRESULT listViewOnCustomDraw(NMLVCUSTOMDRAW* lvc) {
         // Цвета выделения в едином стиле с «Достижениями»
         COLORREF bg = selected ? (dark ? RGB(70, 50, 20) : RGB(255, 230, 180))
                                : (dark ? COL_DARK_CARD : COL_LIGHT_CARD);
-        COLORREF fg = selected ? RGB(255, 255, 255) : (dark ? COL_DARK_TEXT : RGB(42, 33, 19));
-        // В светлой теме текст ВСЕГДА тёмный, в т.ч. на выделенной строке RGB(255,230,180)
-        // В тёмной теме выделенная строка: фон RGB(70,50,20) + акцентная рамка COL_ACCENT + светлый текст
+        // В светлой теме текст ВСЕГДА тёмный, в т.ч. на выделенной строке RGB(255,230,180):
+        // белый текст на персиковом фоне нечитаем.
+        COLORREF txt = g.darkTheme ? RGB(245, 245, 248) : RGB(42, 33, 19);
+        COLORREF fg = selected ? txt : (dark ? COL_DARK_TEXT : RGB(42, 33, 19));
 
         RECT rowRc{};
         ListView_GetItemRect(lv, item, &rowRc, LVIR_BOUNDS);
@@ -6188,6 +6188,7 @@ static LRESULT listViewOnCustomDraw(NMLVCUSTOMDRAW* lvc) {
             lvi.cchTextMax = 512;
             SendMessageW(lv, LVM_GETITEMTEXTW, item, reinterpret_cast<LPARAM>(&lvi));
             if (cellRc.right > cellRc.left && buf[0]) {
+                SetTextColor(hdc, fg); // и на subitems > 0 — тот же контрастный цвет
                 DrawTextW(hdc, buf, -1, &cellRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
         }
@@ -6748,7 +6749,8 @@ LRESULT CALLBACK PanelSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
             bool dark = g.darkTheme;
             COLORREF bg = selected ? (dark ? RGB(70, 50, 20) : RGB(255, 230, 180))
                                    : (dark ? COL_DARK_CARD : COL_LIGHT_CARD);
-            COLORREF fg = selected ? RGB(255, 255, 255) : (dark ? COL_DARK_TEXT : RGB(42, 33, 19));
+            COLORREF txt = dark ? RGB(245, 245, 248) : RGB(42, 33, 19);
+            COLORREF fg = selected ? txt : (dark ? COL_DARK_TEXT : RGB(42, 33, 19));
             HBRUSH fill = CreateSolidBrush(bg);
             FillRect(hdc, &rc, fill);
             DeleteObject(fill);
@@ -7072,8 +7074,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND:
         return 1;
-    case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
+        HDC hdc = (HDC)wp;
+        if ((HWND)lp == g_achList) {
+            // Пустое место под строками «Достижений» — фон карточки темы, а не системный белый
+            if (g.darkTheme) {
+                SetBkColor(hdc, COL_DARK_EDIT);
+                SetTextColor(hdc, COL_DARK_TEXT);
+                return (LRESULT)g_brushDarkEdit;
+            }
+            SetBkColor(hdc, COL_LIGHT_CARD);
+            SetTextColor(hdc, RGB(42, 33, 19));
+            return (LRESULT)g_brushCardLight;
+        }
+        if (!g.darkTheme) break;
+        SetBkColor(hdc, COL_DARK_EDIT);
+        SetTextColor(hdc, COL_DARK_TEXT);
+        return (LRESULT)g_brushDarkEdit;
+    }
+    case WM_CTLCOLOREDIT: {
         if (!g.darkTheme) break;
         HDC hdc = (HDC)wp;
         SetBkColor(hdc, COL_DARK_EDIT);
