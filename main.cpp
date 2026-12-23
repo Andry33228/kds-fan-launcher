@@ -52,7 +52,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.1.0"
+#define KDS_APP_VERSION L"1.0.10"
 
 using std::wstring;
 using std::vector;
