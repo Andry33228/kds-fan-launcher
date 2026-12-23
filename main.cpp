@@ -52,7 +52,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.9"
+#define KDS_APP_VERSION L"1.1.0"
 
 using std::wstring;
 using std::vector;
@@ -63,14 +63,11 @@ constexpr int ID_OPEN_FOLDER = 1005, ID_CHECK_FILES = 1006, ID_CHALLENGE = 1007,
 constexpr int ID_RESOLUTION = 1010, ID_SCALE_FILTER = 1011;
 constexpr int RES_DDRAW_ID = 201;
 constexpr int ID_OPT_COMPAT = 1020, ID_OPT_ADMIN = 1021, ID_OPT_HDSOUND = 1022, ID_OPT_TRACK = 1023, ID_OPT_NOBORDERS = 1024;
-constexpr int ID_OPT_HIGHDPI = 1026, ID_OPT_UNITYBORDERLESS = 1031, ID_SET_SOUNDS = 1509, ID_NOTE_EDIT = 1108, ID_PACK_UNPACK = 1156, ID_SAVE_LEVELS = 1276, ID_PROF_ORIGINAL = 1109, ID_PROF_RENAME = 1110;
+constexpr int ID_OPT_HIGHDPI = 1026, ID_OPT_UNITYBORDERLESS = 1031, ID_SET_SOUNDS = 1509, ID_NOTE_EDIT = 1108, ID_PACK_UNPACK = 1156, ID_PROF_ORIGINAL = 1109, ID_PROF_RENAME = 1110;
 constexpr int ID_MUT_APPLY = 1027, ID_MUT_ROLLBACK = 1028, ID_MUT_SPEED = 1029, ID_MUT_ANGRY = 1030, ID_PACK_PACK = 1158;
 constexpr int ID_PROFLIST = 1101, ID_PROF_ADD = 1102, ID_PROF_ACTIVE = 1103, ID_PROF_REMOVE = 1104, ID_PROF_OPEN = 1105;
 constexpr int ID_PACKLIST = 1151, ID_PACK_ADD = 1152, ID_PACK_INSTALL = 1153, ID_PACK_ROLLBACK = 1154, ID_PACK_REMOVE = 1155;
-constexpr int ID_EPLIST = 1201, ID_EPTRACK = 1202, ID_EPMINUS = 1203, ID_EPPLUS = 1204, ID_EP100 = 1205;
-constexpr int ID_CNT_MINUS = 1300, ID_CNT_PLUS = 1400; // счётчик «раз поймали»
 constexpr int ID_ACHLIST = 1250, ID_ACHSUMMARY = 1251;
-constexpr int ID_EPPROGRESS = 1260;
 constexpr int ID_SET_PATH = 1501, ID_SET_BROWSE = 1502, ID_SET_EXPORT = 1504, ID_SET_RESET = 1505, ID_SET_DARK = 1506,
               ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508, ID_SET_AUTO_UPDATE = 1510, ID_CHECK_UPDATE = 1511,
               ID_SET_DEVELOPER = 1512, ID_SET_SNOW = 1513;
@@ -78,13 +75,11 @@ constexpr int ID_GO_FULL = 1600, ID_GO_BACKBUFFER = 1601, ID_GO_FPS = 1602, ID_G
               ID_GO_AUTOSCROLL = 1604, ID_GO_CURSORS = 1605, ID_GO_APPLY = 1606, ID_GO_MUSIC = 1610,
               ID_GO_MASTER = 1611, ID_GO_BITDEPTH = 1612;
 constexpr int ID_PROF_ISOLATE = 1106, ID_PROF_SAVEFOLDER = 1107, ID_PROF_FIND = 1111;
-constexpr int ID_SAVE_READ = 1270, ID_SAVE_UNLOCK = 1271;
-constexpr int ID_SLOT_COMBO = 1272, ID_SLOT_SAVE = 1273, ID_SLOT_LOAD = 1274, ID_SNAP_FOLDER = 1275;
 constexpr int ID_GO_LOGLOGIC = 1613, ID_GO_LOGPAINT = 1614, ID_GO_LOGSOUND = 1615, ID_GO_OPENLOG = 1616, ID_GO_KILL = 1617;
 constexpr int ID_OPT_SPEEDRUN = 1025;
 constexpr UINT_PTR TIMER_ID = 42, TIMER_SNOW = 43;
 
-const wchar_t* TAB_NAMES[5] = {L"Игра", L"Моды и сборки", L"Эпизоды и статистика", L"Достижения", L"Настройки"};
+const wchar_t* TAB_NAMES[4] = {L"Игра", L"Моды и сборки", L"Достижения", L"Настройки"};
 constexpr wchar_t PANEL_CLASS[] = L"KDSLauncherPanel";
 constexpr wchar_t MAIN_CLASS[] = L"KDSFanLauncherMain";
 
@@ -142,16 +137,11 @@ struct Data {
     long long totalSec = 0;
     int sessions = 0;
     wstring lastPlayed = L"—";
-    int epDone[14] = {};
-    int epDone2[14] = {};
-    int epDone3[28] = {};
-    int caught = 0;
     bool trackTime = true, compatXP = false, runAdmin = false, hdSound = false, darkTheme = false, noBorders = false;
     wstring scaleFilter = L"bilinear(0)";
     bool discordEnabled = true;
     wstring discordClientId;
     bool speedrunEnabled = false;
-    int saveSlot = 1;
     bool highDpi = false;
     bool soundsEnabled = true;
     bool autoUpdateCheck = true;
@@ -165,23 +155,19 @@ Data g;
 wstring g_appDir, g_iniPath;
 
 HWND g_main = nullptr, g_tabs = nullptr;
-HWND g_panels[5] = {};
+HWND g_panels[4] = {};
 HWND g_profileCombo = nullptr, g_profileLbl = nullptr, g_sessionLbl = nullptr, g_playBtn = nullptr;
 HWND g_resCombo = nullptr, g_resStatus = nullptr, g_scaleCombo = nullptr;
 HWND g_chkCompat = nullptr, g_chkAdmin = nullptr, g_chkHdSound = nullptr, g_chkTrack = nullptr, g_chkNoBorders = nullptr;
 HWND g_profList = nullptr, g_packList = nullptr;
-HWND g_statsSummary = nullptr, g_epList = nullptr, g_epTrack = nullptr, g_epLabel = nullptr, g_epProgress = nullptr, g_epGroupBox = nullptr;
-HWND g_btnSaveRead = nullptr, g_btnSaveUnlock = nullptr, g_btnSaveLevels = nullptr;
-HWND g_btnSlotSave = nullptr, g_btnSlotLoad = nullptr, g_btnSnapFolder = nullptr;
-HWND g_caughtVal = nullptr;
 HWND g_achSummary = nullptr, g_achList = nullptr;
 HWND g_pathEdit = nullptr, g_chkDark = nullptr, g_chkDiscord = nullptr, g_discordIdEdit = nullptr;
 HWND g_goFull = nullptr, g_goBackbuffer = nullptr, g_goFps = nullptr, g_goTimelimit = nullptr,
      g_goAutoscroll = nullptr, g_goCursors = nullptr, g_goMusicTrack = nullptr, g_goMasterTrack = nullptr,
      g_goMusicVal = nullptr, g_goMasterVal = nullptr, g_goBitdepth = nullptr, g_goStatus = nullptr;
-HWND g_saveInfo = nullptr, g_modInfo = nullptr;
+HWND g_modInfo = nullptr;
 HWND g_goLogLogic = nullptr, g_goLogPaint = nullptr, g_goLogSound = nullptr;
-HWND g_slotCombo = nullptr, g_chkSpeedrun = nullptr, g_overlay = nullptr, g_chkProfOriginal = nullptr;
+HWND g_chkSpeedrun = nullptr, g_overlay = nullptr, g_chkProfOriginal = nullptr;
 int g_ovPrefX = 0, g_ovPrefY = 0, g_ovLastScreenW = 0, g_ovLastScreenH = 0;
 HFONT g_ovFontTimer = nullptr, g_ovFontSmall = nullptr; // шрифты компактной плашки оверлея
 // Кнопки оверлея (режим разработчика): рисуются как области, не забирают фокус у игры
@@ -228,12 +214,9 @@ struct TgaImage { int w = 0, h = 0, bpp = 0; bool topDown = false; std::vector<u
 struct TgaSource { wstring desc; wstring fullPath; std::string entryName; bool fromBnd = false; int bpp = 0; int w = 0, h = 0; wstring inner; };
 bool decodeTga(const std::string& data, TgaImage& out);
 std::vector<TgaSource> findLoadingTgas(const Profile& p);
-void showTgaPreview(HWND owner, const Profile& p);
 // -------- Файл-диагностика сборки --------
 void showFileCheckDialog(HWND owner, const Profile& p);
 wstring g_bannerSub = L"СЛАДКАЯ МЕСТЬ · FAN LAUNCHER";
-int g_saveLevelsTotal = 0, g_saveLevelsDone = 0;
-bool g_saveParsed = false;
 HFONT g_font = nullptr, g_fontBold = nullptr, g_fontCard = nullptr, g_bannerFont = nullptr, g_bannerSubFont = nullptr;
 HBRUSH g_panelBrush = nullptr, g_brushLight = nullptr, g_brushDark = nullptr, g_brushDarkEdit = nullptr;
 HBRUSH g_brushCardDark = nullptr, g_brushCardLight = nullptr;
@@ -301,6 +284,22 @@ HWND g_snowDlg = nullptr;           // окно «Настройки снега�
 HWND g_snowTrkCount = nullptr, g_snowTrkSpeed = nullptr, g_snowTrkWind = nullptr, g_snowTrkSize = nullptr;
 HWND g_snowValCount = nullptr, g_snowValSpeed = nullptr, g_snowValWind = nullptr, g_snowValSize = nullptr;
 HWND g_snowTintCombo = nullptr, g_snowChkSparkles = nullptr, g_btnSnowSettings = nullptr;
+
+// -------- Достижения (24, независимы от userdata.ngh) --------
+constexpr int ACH_COUNT = 24;
+enum AchEvent { EV_MODDER = 0, EV_ISOLATED, EV_MUTATOR, EV_CHALLENGE, EV_RETRO, EV_INSPECTOR,
+                EV_SHORTCUT, EV_THEME, EV_SNOW, EV_BLIZZARD, EV_NIGHT, EV_DEV, EV_COUNT };
+const wchar_t* ACH_EV_KEYS[EV_COUNT] = { L"EvModder", L"EvIsolated", L"EvMutator", L"EvChallenge", L"EvRetro",
+                                         L"EvInspector", L"EvShortcut", L"EvTheme", L"EvSnow", L"EvBlizzard", L"EvNight", L"EvDev" };
+bool g_achOpen[ACH_COUNT] = {};
+bool g_achEvt[EV_COUNT] = {};
+std::vector<wstring> g_playedProfiles;
+std::vector<int> g_pendingAch;
+static HWND g_achDlg = nullptr;
+bool g_achHoldPopup = false;
+bool g_achShowReady = false; // показ попапов разрешён после стартового таймера 0x5150
+void checkAchievements(bool autoShow);
+void achMarkEvent(int ev);
 
 // Переиспользуемый offscreen DC для отрисовки снега поверх кэша баннера.
 // Вся GDI-память выделяется здесь при смене размера и живёт до WM_DESTROY.
@@ -786,7 +785,7 @@ static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wc
 }
 
 // HEAD-запрос к github.com/releases/latest с отключённым автoredirect.
-// Возвращает заголовок Location (например .../releases/tag/1.0.9) — тег свежего релиза.
+// Возвращает заголовок Location (например .../releases/tag/1.1.0) — тег свежего релиза.
 // GitHub без редиректа возвращает 302 + Location; с редиректом Location теряется (стало 200).
 static bool httpHeadLocation(const wstring& url, wstring& location, wstring& err) {
     HINTERNET sess = winHttpSession(30000);
@@ -898,7 +897,7 @@ static UpdateInfo checkUpdateInfo() {
     wstring location, headErr;
     const wstring latestUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/latest";
     if (httpHeadLocation(latestUrl, location, headErr)) {
-        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.0.9, и v1.0.9).
+        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.1.0, и v1.1.0).
         size_t pos = location.find(L"/releases/tag/");
         if (pos != wstring::npos) {
             size_t start = pos + 14; // длина "/releases/tag/"
@@ -1276,7 +1275,6 @@ PROCESS_INFORMATION g_proc{};
 bool g_hasProc = false, g_playing = false;
 ULONGLONG g_startedTick = 0;
 long long g_sessionStartUnix = 0;
-int g_selEp = 0;
 
 // ----------------------------- helpers -----------------------------
 wstring exeDir() {
@@ -1340,20 +1338,7 @@ wstring fmtHMS(long long sec) {
     swprintf_s(buf, L"%02lld:%02lld:%02lld", sec / 3600, (sec % 3600) / 60, sec % 60);
     return buf;
 }
-int curPart();
-const Episode* curEpisodes();
-int* curDoneArr();
-int totalTricksCur();
-int totalDoneCur();
-int totalDone() { int s = 0; for (int v : g.epDone) s += v; return s; } // КДС1 (для ачивок первой части)
 int curCount();
-int episodes100() {
-    const Episode* eps = curEpisodes(); int* done = curDoneArr();
-    int s = 0; for (int i = 0; i < curCount(); i++) if (done[i] >= eps[i].tricks) s++;
-    return s;
-}
-bool allPart2_100() { for (int i = 0; i < 14; i++) if (g.epDone2[i] < EPISODES2[i].tricks) return false; return true; }
-bool season100(int first) { for (int i = first; i < first + (first == 0 ? 6 : 4); i++) if (g.epDone[i] < EPISODES1[i].tricks) return false; return true; }
 wstring jsonEscape(const wstring& s) {
     wstring r;
     for (wchar_t c : s) { if (c == L'\\') r += L"\\\\"; else if (c == L'"') r += L"\\\""; else if (c >= 32) r += c; }
@@ -1418,7 +1403,6 @@ void loadData() {
     g.totalSec = iniGetInt(L"Stats", L"TotalSec", 0);
     g.sessions = iniGetInt(L"Stats", L"Sessions", 0);
     g.lastPlayed = iniGet(L"Stats", L"Last", L"—");
-    g.caught = iniGetInt(L"Stats", L"Caught", 0);
     g.trackTime = iniGetInt(L"Settings", L"TrackTime", 1) != 0;
     g.compatXP = iniGetInt(L"Settings", L"CompatXP", 0) != 0;
     g.runAdmin = iniGetInt(L"Settings", L"RunAdmin", 0) != 0;
@@ -1429,7 +1413,6 @@ void loadData() {
     g.discordEnabled = iniGetInt(L"Settings", L"DiscordEnabled", 1) != 0;
     g.discordClientId = iniGet(L"Settings", L"DiscordClientId", L"");
     g.speedrunEnabled = iniGetInt(L"Settings", L"SpeedrunEnabled", 0) != 0;
-    g.saveSlot = std::clamp(iniGetInt(L"Settings", L"SaveSlot", 1), 1, 3);
     g.highDpi = iniGetInt(L"Settings", L"HighDpi", 0) != 0;
     g.soundsEnabled = iniGetInt(L"Settings", L"SoundsEnabled", 1) != 0;
     g.autoUpdateCheck = iniGetInt(L"Settings", L"AutoUpdateCheck", 1) != 0;
@@ -1442,20 +1425,47 @@ void loadData() {
     g_snowSize = std::clamp(iniGetInt(L"Settings", L"SnowSize", 100), 60, 180);
     g_snowTint = std::clamp(iniGetInt(L"Settings", L"SnowTint", 0), 0, 2);
     g_snowSparkles = iniGetInt(L"Settings", L"SnowSparkles", 0) != 0;
+    // Достижения: только чтение (никаких записей в ini до ShowWindow). Старые ключи Ach* игнорируются.
+    for (int i = 0; i < ACH_COUNT; i++)
+        g_achOpen[i] = iniGetInt(L"Achievements", (L"Ach2_" + std::to_wstring(i)).c_str(), 0) != 0;
+    for (int i = 0; i < EV_COUNT; i++)
+        g_achEvt[i] = iniGetInt(L"Achievements", ACH_EV_KEYS[i], 0) != 0;
+    g_playedProfiles.clear();
+    {
+        wstring s = iniGet(L"Achievements", L"PlayedProfiles", L"");
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t c = s.find(L',', pos);
+            wstring item = trimW(s.substr(pos, c == wstring::npos ? wstring::npos : c - pos));
+            if (!item.empty()) {
+                bool seen = false;
+                for (auto& e : g_playedProfiles) if (e == item) { seen = true; break; }
+                if (!seen) g_playedProfiles.push_back(item);
+            }
+            if (c == wstring::npos) break;
+            pos = c + 1;
+        }
+    }
+    g_pendingAch.clear();
+    {
+        wstring s = iniGet(L"Achievements", L"PendingAch", L"");
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t c = s.find(L',', pos);
+            wstring item = trimW(s.substr(pos, c == wstring::npos ? wstring::npos : c - pos));
+            if (!item.empty()) {
+                int idx = _wtoi(item.c_str());
+                if (idx >= 0 && idx < ACH_COUNT) {
+                    bool seen = false;
+                    for (int v : g_pendingAch) if (v == idx) { seen = true; break; }
+                    if (!seen) g_pendingAch.push_back(idx);
+                }
+            }
+            if (c == wstring::npos) break;
+            pos = c + 1;
+        }
+    }
     if (g.discordClientId.empty()) g.discordClientId = DISCORD_DEFAULT_CLIENT_ID;
-    for (int i = 0; i < 14; i++) {
-        int v = iniGetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), 0);
-        g.epDone[i] = std::clamp(v, 0, EPISODES1[i].tricks);
-    }
-    for (int i = 0; i < 14; i++) {
-        int v = iniGetInt(L"Episodes2", (L"E" + std::to_wstring(i)).c_str(), 0);
-        g.epDone2[i] = std::clamp(v, 0, EPISODES2[i].tricks);
-    }
-    for (int i = 0; i < 28; i++) {
-        int v = iniGetInt(L"Episodes3", (L"E" + std::to_wstring(i)).c_str(), 0);
-        int mx = i < 14 ? EPISODES1[i].tricks : EPISODES2[i - 14].tricks;
-        g.epDone3[i] = std::clamp(v, 0, mx);
-    }
     int pc = iniGetInt(L"Profiles", L"Count", 0);
     std::vector<int> unknownOrig;
     for (int i = 0; i < pc; i++) {
@@ -1516,7 +1526,6 @@ void saveData() {
     iniSetInt(L"Stats", L"TotalSec", g.totalSec);
     iniSetInt(L"Stats", L"Sessions", g.sessions);
     iniSet(L"Stats", L"Last", g.lastPlayed);
-    iniSetInt(L"Stats", L"Caught", g.caught);
     iniSetInt(L"Settings", L"TrackTime", g.trackTime ? 1 : 0);
     iniSetInt(L"Settings", L"CompatXP", g.compatXP ? 1 : 0);
     iniSetInt(L"Settings", L"RunAdmin", g.runAdmin ? 1 : 0);
@@ -1527,7 +1536,6 @@ void saveData() {
     iniSetInt(L"Settings", L"DiscordEnabled", g.discordEnabled ? 1 : 0);
     iniSet(L"Settings", L"DiscordClientId", g.discordClientId);
     iniSetInt(L"Settings", L"SpeedrunEnabled", g.speedrunEnabled ? 1 : 0);
-    iniSetInt(L"Settings", L"SaveSlot", g.saveSlot);
     iniSetInt(L"Settings", L"HighDpi", g.highDpi ? 1 : 0);
     iniSetInt(L"Settings", L"SoundsEnabled", g.soundsEnabled ? 1 : 0);
     iniSetInt(L"Settings", L"AutoUpdateCheck", g.autoUpdateCheck ? 1 : 0);
@@ -1541,9 +1549,6 @@ void saveData() {
     iniSetInt(L"Settings", L"SnowSparkles", g_snowSparkles ? 1 : 0);
     iniSetInt(L"Settings", L"PendingRollback", g_srPendingRollback ? 1 : 0);
     iniSet(L"Settings", L"ChallengeProfileDir", g_srChallengeProfileDir);
-    for (int i = 0; i < 14; i++) iniSetInt(L"Episodes", (L"E" + std::to_wstring(i)).c_str(), g.epDone[i]);
-    for (int i = 0; i < 14; i++) iniSetInt(L"Episodes2", (L"E" + std::to_wstring(i)).c_str(), g.epDone2[i]);
-    for (int i = 0; i < 28; i++) iniSetInt(L"Episodes3", (L"E" + std::to_wstring(i)).c_str(), g.epDone3[i]);
     iniSetInt(L"Profiles", L"Count", (long long)g.profiles.size());
     iniSetInt(L"Profiles", L"Active", g.activeProfile);
     for (size_t i = 0; i < g.profiles.size(); i++) {
@@ -1645,12 +1650,7 @@ Profile* activeProfile() {
     if (g.profiles.empty() || g.activeProfile < 0 || g.activeProfile >= (int)g.profiles.size()) return nullptr;
     return &g.profiles[g.activeProfile];
 }
-int curPart() { Profile* p = activeProfile(); return (p && (p->part == 2 || p->part == 3)) ? p->part : 1; }
-int curCount() { return curPart() == 3 ? 28 : 14; }
-const Episode* curEpisodes() { return curPart() == 3 ? EPISODES3 : (curPart() == 2 ? EPISODES2 : EPISODES1); }
-int* curDoneArr() { return curPart() == 3 ? g.epDone3 : (curPart() == 2 ? g.epDone2 : g.epDone); }
-int totalTricksCur() { return curPart() == 3 ? TOTAL_TRICKS3 : (curPart() == 2 ? TOTAL_TRICKS2 : TOTAL_TRICKS); }
-int totalDoneCur() { int s = 0; int* a = curDoneArr(); for (int i = 0; i < curCount(); i++) s += a[i]; return s; }
+int curCount() { Profile* p = activeProfile(); return (p && p->part == 3) ? 28 : 14; }
 wstring activeExeFull() {
     Profile* p = activeProfile();
     return p ? (p->dir + L"\\" + p->exeRel) : L"";
@@ -2318,7 +2318,6 @@ void updateModInfoForIndex(int idx) {
     SetWindowTextW(g_modInfo, line.c_str());
 }
 
-struct SaveLevel { wstring name, state; int score = -1, quota = -1; };
 // --- inflate (raw deflate) для zlib/deflate сейвов ---
 struct BitReader {
     const unsigned char* data = nullptr;
@@ -2534,73 +2533,6 @@ static wstring resolveSaveFolder(const Profile& p) {
     return folderFromBndGameXml(p);
 }
 
-// Документы через оба провайдера (FOLDERID_Documents + %USERPROFILE%\Documents на случай рассинхрона OneDrive)
-static std::vector<wstring> documentsRoots() {
-    std::vector<wstring> roots;
-    wstring d1 = documentsDir();
-    if (!d1.empty()) roots.push_back(d1);
-    wchar_t buf[MAX_PATH] = {};
-    if (GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH) > 0) {
-        wstring d2 = wstring(buf) + L"\\Documents";
-        if (d2 != d1) roots.push_back(d2);
-    }
-    return roots;
-}
-
-bool locateUserData(const Profile& p, wstring& outPath, wstring* errPaths = nullptr) {
-    std::vector<wstring> cands;
-    wstring pkey = profileKey(p.dir);
-    wstring folder = resolveSaveFolder(p);
-
-    // 1) Ручной путь к сейву из launcher.ini (per profile)
-    wstring savePath;
-    for (size_t i = 0; i < g.profiles.size(); i++)
-        if (g.profiles[i].dir == p.dir) {
-            savePath = iniGet(L"Profiles", (L"P" + std::to_wstring(i) + L"SavePath").c_str(), L"");
-            break;
-        }
-    if (!savePath.empty()) {
-        cands.push_back(savePath);
-        if (fileExists(savePath)) { outPath = savePath; return true; }
-    }
-
-    // 2) Внутри папки сборки (портативные сборки/репаки)
-    cands.push_back(p.dir + L"\\userdata.ngh");
-    cands.push_back(p.dir + L"\\bin\\userdata.ngh");
-    cands.push_back(p.dir + L"\\data\\userdata.ngh");
-    cands.push_back(p.dir + L"\\Saves\\userdata.ngh");
-    cands.push_back(p.dir + L"\\save\\userdata.ngh");
-
-    // 3) Документы через оба провайдера
-    for (auto& docs : documentsRoots()) {
-        if (!folder.empty()) cands.push_back(docs + L"\\JoWooD\\" + folder + L"\\userdata.ngh");
-        cands.push_back(docs + L"\\JoWooD\\KDS_" + pkey + L"\\userdata.ngh");  // своя папка мода — приоритет
-        cands.push_back(docs + L"\\JoWooD\\NFH1\\userdata.ngh");               // общий Steam/GOG — только фолбэк
-        cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell 1\\userdata.ngh");
-        cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell\\userdata.ngh");
-        cands.push_back(docs + L"\\JoWooD\\NFH2\\userdata.ngh");
-        cands.push_back(docs + L"\\JoWooD\\Neighbours From Hell 2\\userdata.ngh");
-    }
-
-    // 4) VirtualStore (если папка сборки в Program Files*)
-    wchar_t local[MAX_PATH] = {};
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) {
-        wstring vs = wstring(local) + L"\\VirtualStore";
-        cands.push_back(vs + L"\\Program Files\\JoWooD\\NFH1\\userdata.ngh");
-        cands.push_back(vs + L"\\Program Files (x86)\\JoWooD\\NFH1\\userdata.ngh");
-        cands.push_back(vs + L"\\Program Files\\JoWooD\\Neighbours From Hell 1\\userdata.ngh");
-        cands.push_back(vs + L"\\Program Files\\JoWooD\\Neighbours From Hell\\userdata.ngh");
-        cands.push_back(vs + L"\\Documents\\JoWooD\\NFH1\\userdata.ngh");
-        cands.push_back(vs + L"\\Documents\\JoWooD\\Neighbours From Hell 1\\userdata.ngh");
-    }
-
-    for (auto& c : cands) {
-        if (errPaths) *errPaths += c + L"\r\n";
-        if (fileExists(c)) { outPath = c; return true; }
-    }
-    return false;
-}
-
 bool parseZipLocal(const std::string& bytes, std::vector<ZipEntryInfo>& out);
 // ----------------------------- ZIP writer (Store + CRC32) для пересборки .bnd -----------------------------
 struct ZipOutEntry { std::string name; std::string data; };
@@ -2774,7 +2706,7 @@ wstring scaleSpeedsInActorBlock(wstring doc, const wchar_t* actorName, double fa
             size_t ve = seg.find(L'"', vs);
             if (ve == wstring::npos) break;
             long v = wcstol(seg.substr(vs, ve - vs).c_str(), nullptr, 10);
-            long nv = (long)lrint((double)v * factor);
+            long nv = (long)std::lround((double)v * factor);
             if (nv < 1) nv = 1;
             wstring rep = needle + std::to_wstring(nv) + L"\"";
             seg.replace(sp, ve - sp + 1, rep);
@@ -2936,256 +2868,6 @@ bool applyMutators(const Profile& p, double woodyF, double neighF, double angryF
     report = L"Мутаторы применены к файлам: " + std::to_wstring(changed) + L". Оригинал: backups\\mutators\\…\\gamedata.bnd.orig";
     return true;
 }
-// ----------------------------- TGA превью окно -----------------------------
-static HWND g_tgaDlg = nullptr;
-static int g_tgaIdx = 0;
-static std::vector<TgaSource> g_tgaSources;
-static HBITMAP g_tgaBmp = nullptr;
-static int g_tgaBmpW = 0, g_tgaBmpH = 0;
-
-static void tgaFreeBmp() { if (g_tgaBmp) { DeleteObject(g_tgaBmp); g_tgaBmp = nullptr; g_tgaBmpW = 0; g_tgaBmpH = 0; } }
-
-static bool tgaLoadCurrent() {
-    tgaFreeBmp();
-    if (g_tgaSources.empty() || g_tgaIdx < 0 || g_tgaIdx >= (int)g_tgaSources.size()) return false;
-    const auto& src = g_tgaSources[g_tgaIdx];
-    std::string bytes;
-    std::string entryData;
-    if (src.fromBnd) {
-        if (!readAllBytes(src.fullPath, bytes)) return false;
-        std::vector<ZipEntryInfo> entries;
-        if (!parseZipEntries(bytes, entries)) return false;
-        bool found = false;
-        for (auto& e : entries) {
-            wstring wname(e.name.begin(), e.name.end());
-            if (wname == src.desc) { } // match by index instead below
-        }
-        // проще: ищем по entryName
-        for (auto& e : entries) {
-            if (e.name == src.entryName) {
-                if (!extractZipEntryData(bytes, e, entryData)) return false;
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
-        bytes = entryData;
-    } else {
-        if (!readAllBytes(src.fullPath, bytes)) return false;
-    }
-    TgaImage img;
-    if (!decodeTga(bytes, img)) return false;
-    g_tgaSources[g_tgaIdx].bpp = img.bpp;
-    // создаём DIB-сегмент для HBITMAP (BGRA -> BITMAPINFOHEADER)
-    int w = img.w, h = img.h;
-    int stride = ((w * 32 + 31) / 32) * 4;
-    size_t bmpSize = (size_t)stride * (size_t)h;
-    std::vector<uint8_t> dib(bmpSize, 0);
-    uint8_t* dibRow = dib.data();
-    const uint8_t* srcRow = img.rgba.data();
-    for (int y = 0; y < h; y++) {
-        int row = img.topDown ? y : (h - 1 - y);
-        const uint8_t* srcP = srcRow + (size_t)row * (size_t)w * 4;
-        uint8_t* dstP = dibRow + (size_t)y * (size_t)stride;
-        for (int x = 0; x < w; x++) {
-            dstP[x * 4 + 0] = srcP[x * 4 + 0]; // B
-            dstP[x * 4 + 1] = srcP[x * 4 + 1]; // G
-            dstP[x * 4 + 2] = srcP[x * 4 + 2]; // R
-            dstP[x * 4 + 3] = 0;               // A (unused for DIB)
-        }
-    }
-    BITMAPINFOHEADER bih{};
-    bih.biSize = sizeof(bih);
-    bih.biWidth = w;
-    bih.biHeight = -h; // top-down
-    bih.biPlanes = 1;
-    bih.biBitCount = 32;
-    bih.biCompression = BI_RGB;
-    void* bits = nullptr;
-    g_tgaBmp = CreateDIBSection(nullptr, (BITMAPINFO*)&bih, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!g_tgaBmp) return false;
-    memcpy(bits, dib.data(), bmpSize);
-    g_tgaBmpW = w; g_tgaBmpH = h;
-    return true;
-}
-
-LRESULT CALLBACK TgaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE: {
-        applyDwmDarkMode(hwnd, g.darkTheme);
-        // кнопки навигации
-        mkButton(hwnd, L"Пред.", 12, SC(44), 70, 30, 2001);
-        mkButton(hwnd, L"След.", 92, SC(44), 70, 30, 2002);
-        mkButton(hwnd, L"Закрыть", 172, SC(44), 70, 30, 2003);
-        // заголовок источника
-        g_tgaDlg = hwnd;
-        if (!tgaLoadCurrent()) {
-            MessageBoxW(hwnd, L"Не удалось декодировать выбранный .tga.\r\nФайл может быть изменён или повреждён.",
-                        L"Превью loading.tga", MB_OK | MB_ICONWARNING);
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        InvalidateRect(hwnd, nullptr, TRUE);
-        return 0;
-    }
-    case WM_CTLCOLORBTN: {
-        HDC hdc = (HDC)wp;
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
-        return (LRESULT)(g.darkTheme ? g_brushDark : g_brushLight);
-    }
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_KEYDOWN:
-        if (wp == VK_TAB) {
-            HWND btns[4];
-            int n = 0;
-            for (HWND c = GetWindow(hwnd, GW_CHILD); c && n < 4; c = GetWindow(c, GW_HWNDNEXT)) {
-                wchar_t cls[32] = {};
-                GetClassNameW(c, cls, 32);
-                if (lstrcmpW(cls, L"Button") == 0 && IsWindowVisible(c)) btns[n++] = c;
-            }
-            if (n > 0) {
-                HWND focus = GetFocus();
-                int idx = -1;
-                for (int i = 0; i < n; i++) if (btns[i] == focus) idx = i;
-                int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
-                int next = (idx < 0) ? (dir > 0 ? 0 : n - 1) : (idx + dir + n) % n;
-                SetFocus(btns[next]);
-            }
-            return 0;
-        }
-        break;
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc{}; GetClientRect(hwnd, &rc);
-        FillRect(hdc, &rc, g.darkTheme ? g_brushDark : g_brushLight);
-        // текст информации о файле (над картинкой)
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
-        HFONT f = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
-        HGDIOBJ of = f ? SelectObject(hdc, f) : nullptr;
-        if (!g_tgaSources.empty()) {
-            const auto& src = g_tgaSources[g_tgaIdx];
-            wstring infoLabel = (src.inner.empty() ? baseName(src.fullPath) : src.inner) +
-                                L"  —  " + std::to_wstring(g_tgaBmpW) + L"×" + std::to_wstring(g_tgaBmpH) +
-                                L", " + std::to_wstring(src.bpp) + L"bpp  (" + std::to_wstring(g_tgaIdx + 1) +
-                                L"/" + std::to_wstring(g_tgaSources.size()) + L")";
-            RECT tr{SC(12), SC(4), rc.right - SC(12), SC(36)};
-            DrawTextW(hdc, infoLabel.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else {
-            RECT tr{SC(12), SC(4), rc.right - SC(12), SC(36)};
-            DrawTextW(hdc, L"loading.tga не найден", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
-        if (of) SelectObject(hdc, of);
-        // aspect-fit рендеринг картинки под кнопками и информационной строкой
-        if (g_tgaBmp && g_tgaBmpW > 0 && g_tgaBmpH > 0) {
-            int btnBottom = SC(82);
-            int availW = rc.right - SC(24);
-            int availH = rc.bottom - btnBottom - SC(12);
-            // вычисляем масштаб с сохранением пропорций
-            double scale = std::min((double)availW / g_tgaBmpW, (double)availH / g_tgaBmpH);
-            if (scale < 1.0 || g_tgaBmpW > availW || g_tgaBmpH > availH) {
-                int dispW = (int)(g_tgaBmpW * scale);
-                int dispH = (int)(g_tgaBmpH * scale);
-                int x = SC(12) + (availW - dispW) / 2;
-                int y = btnBottom + (availH - dispH) / 2;
-                HDC mdc = CreateCompatibleDC(hdc);
-                HBITMAP old = (HBITMAP)SelectObject(mdc, g_tgaBmp);
-                StretchBlt(hdc, x, y, dispW, dispH, mdc, 0, 0, g_tgaBmpW, g_tgaBmpH, SRCCOPY);
-                SelectObject(mdc, old);
-                DeleteDC(mdc);
-            } else {
-                int x = SC(12) + (availW - g_tgaBmpW) / 2;
-                int y = btnBottom + (availH - g_tgaBmpH) / 2;
-                HDC mdc = CreateCompatibleDC(hdc);
-                HBITMAP old = (HBITMAP)SelectObject(mdc, g_tgaBmp);
-                BitBlt(hdc, x, y, g_tgaBmpW, g_tgaBmpH, mdc, 0, 0, SRCCOPY);
-                SelectObject(mdc, old);
-                DeleteDC(mdc);
-            }
-        }
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    case WM_COMMAND:
-        if (LOWORD(wp) == 2001) { // Пред.
-            if (g_tgaIdx > 0) { g_tgaIdx--; tgaLoadCurrent(); InvalidateRect(hwnd, nullptr, TRUE); }
-            return 0;
-        }
-        if (LOWORD(wp) == 2002) { // След.
-            if (g_tgaIdx + 1 < (int)g_tgaSources.size()) { g_tgaIdx++; tgaLoadCurrent(); InvalidateRect(hwnd, nullptr, TRUE); }
-            return 0;
-        }
-        if (LOWORD(wp) == 2003) { // Закрыть
-            g_tgaDlg = nullptr;
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        break;
-    case WM_DESTROY:
-        g_tgaDlg = nullptr;
-        tgaFreeBmp();
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static wstring g_tgaLogPath;
-
-static bool writeUtf8File(const wstring& path, const wstring& text) {
-    int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return false;
-    std::string buf((size_t)len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &buf[0], len, nullptr, nullptr);
-    FILE* f = _wfopen(path.c_str(), L"wb");
-    if (!f) return false;
-    bool ok = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
-    std::fclose(f);
-    return ok;
-}
-
-void showTgaPreview(HWND owner, const Profile& p) {
-    if (isUnityProfile(p)) {
-        MessageBoxW(owner, L"Unity-ремастер (Back From Hell):\r\n"
-                          L"у него нет .bnd-архивов и loading.tga — превью недоступно.",
-                    L"Превью loading.tga", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    if (g_tgaDlg) {
-        SetWindowPos(g_tgaDlg, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        SetForegroundWindow(g_tgaDlg);
-        return;
-    }
-    g_tgaSources = findLoadingTgas(p);
-    g_tgaIdx = 0;
-    if (!g_tgaLogPath.empty()) {
-        wstring log = L"TGA sources: " + std::to_wstring(g_tgaSources.size()) + L"\n";
-        for (const auto& s : g_tgaSources)
-            log += s.inner + L" | " + std::to_wstring(s.w) + L"x" + std::to_wstring(s.h) +
-                   L" | " + std::to_wstring(s.bpp) + L"bpp | " + s.desc + L"\n";
-        writeUtf8File(g_tgaLogPath, log);
-    }
-    if (g_tgaSources.empty()) {
-        MessageBoxW(owner, L"В архивах .bnd и папке data не найдено ни одного валидного экрана загрузки.\r\n"
-                          L"Проверялись loading*.tga / load*.tga / menu*.tga / intro*.tga / boot*.tga;\r\n"
-                          L"битые записи и 0×0 кадры пропускались.",
-                    L"Превью loading.tga", MB_OK | MB_ICONWARNING);
-        return;
-    }
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = TgaWndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"KDS TgaPreview";
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
-    RegisterClassW(&wc);
-    HWND dlg = CreateWindowExW(WS_EX_OVERLAPPEDWINDOW, L"KDS TgaPreview", L"Превью loading.tga",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, SC(460), SC(420), owner, nullptr, GetModuleHandleW(nullptr), nullptr);
-    ShowWindow(dlg, SW_SHOW);
-}
 // ----------------------------- диагностика файлов сборки -----------------------------
 static HWND g_fcDlg = nullptr;
 static std::wstring g_fcReport;
@@ -3257,6 +2939,7 @@ LRESULT CALLBACK FileCheckWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_DESTROY:
         g_fcDlg = nullptr;
+        checkAchievements(true); // отложенный попап (напр. «Инспектор») — после закрытия отчёта
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -3577,200 +3260,6 @@ int extractZipAllTo(const wstring& zipPath, const wstring& destDir) {
     return n;
 }
 
-bool parseUserData(const Profile& p, std::vector<SaveLevel>& levels, wstring& usedPath, wstring& err) {
-    levels.clear();
-    wstring errPaths;
-    if (!locateUserData(p, usedPath, &errPaths)) {
-        // не найден — показываем сообщение со списком проверенных путей и предлагаем выбрать вручную
-        wstring msg = L"userdata.ngh не найден. Игра, вероятно, ещё не запускалась (уровень не пройден).\r\n\r\n"
-                      L"Проверенные пути:\r\n" + errPaths +
-                      L"\r\nВыберите файл userdata.ngh вручную (или нажмите Отмена, чтобы пропустить).";
-        int res = MessageBoxW(nullptr, msg.c_str(), L"userdata.ngh не найден", MB_OKCANCEL | MB_ICONWARNING);
-        if (res == IDCANCEL) { err = L"userdata.ngh не найден."; return false; }
-        // диалог выбора файла
-        OPENFILENAMEW ofn{}; wchar_t szFile[MAX_PATH] = L"";
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = nullptr;
-        ofn.lpstrFilter = L"Файлы сейва (*.ngh)\0*.ngh\0Все файлы (*.*)\0*.*\0";
-        ofn.lpstrFile = szFile; ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
-        ofn.lpstrTitle = L"Укажите файл userdata.ngh";
-        if (!GetOpenFileNameW(&ofn)) { err = L"Путь к userdata.ngh не выбран."; return false; }
-        usedPath = szFile;
-        // сохраняем выбранный путь в профиль (launcher.ini)
-        for (size_t i = 0; i < g.profiles.size(); i++)
-            if (g.profiles[i].dir == p.dir) {
-                g.profiles[i].savePath = usedPath;
-                iniSet(L"Profiles", (L"P" + std::to_wstring(i) + L"SavePath").c_str(), usedPath);
-                break;
-            }
-    }
-    std::string bytes;
-    if (!readAllBytes(usedPath, bytes)) { err = L"Не удалось прочитать userdata.ngh."; return false; }
-    auto looksXml = [](const wstring& t) {
-        wstring s = t;
-        if (!s.empty() && s[0] == 0xFEFF) s.erase(s.begin());
-        return s.rfind(L"<?xml", 0) == 0 || s.rfind(L"<userdata", 0) == 0;
-    };
-    auto xorBytes = [](const std::string& in, unsigned char key) {
-        std::string r = in;
-        for (size_t i = 0; i < r.size(); i++) r[i] = (char)((unsigned char)r[i] ^ key);
-        return r;
-    };
-    wstring doc;
-    // 1) классика: XOR 0x2F -> UTF-16LE XML
-    doc = decodeXmlBytes(xorBytes(bytes, 0x2F));
-    // 2) открытый XML
-    if (!looksXml(doc)) doc = decodeXmlBytes(bytes);
-    // 3) перебор одно-байтового XOR-ключа (другие сборки/версии)
-    if (!looksXml(doc)) {
-        std::string head = bytes.substr(0, 512);
-        for (int key = 1; key < 256 && !looksXml(doc); key++) {
-            if (key == 0x2F) continue;
-            wstring cand = decodeXmlBytes(xorBytes(head, (unsigned char)key));
-            if (looksXml(cand)) doc = decodeXmlBytes(xorBytes(bytes, (unsigned char)key));
-        }
-    }
-    // 4) deflate/zlib поток со сдвигом заголовка 0..1024 (наш inflate), результат сам XML или XOR 0x2F
-    if (!looksXml(doc)) {
-        size_t maxOff = bytes.size() < 1024 ? bytes.size() : 1024;
-        for (size_t off = 0; off <= maxOff && !looksXml(doc); off++) {
-            std::string dec;
-            if (!inflateRaw(bytes, off, dec) || dec.size() < 50) continue;
-            wstring cand = decodeXmlBytes(dec);
-            if (looksXml(cand)) doc = cand;
-            else {
-                cand = decodeXmlBytes(xorBytes(dec, 0x2F));
-                if (looksXml(cand)) doc = cand;
-            }
-        }
-    }
-    if (!looksXml(doc) || doc.find(L"<userdata") == wstring::npos) {
-        wchar_t hex[96] = {};
-        int hn = 0;
-        for (size_t i = 0; i < bytes.size() && i < 16; i++)
-            hn += swprintf_s(hex + hn, 4, L"%02X ", (unsigned char)bytes[i]);
-        err = L"Формат сейва Steam/GOG NFH1 зашифрован (пока не поддерживается).\r\n"
-              L"Поддерживаются классика и моды (XOR 0x2F).\r\n\r\n"
-              L"Файл: " + usedPath + L"\r\n"
-              L"Размер: " + std::to_wstring(bytes.size()) + L" байт\r\n"
-              L"Первые 16 байт (hex): " + wstring(hex) + L"\r\n\r\n"
-              L"Пришлите этот файл (или его хэш/первые байты) для разбора формата.";
-        return false;
-    }
-    size_t pos = 0;
-    while ((pos = doc.find(L"<level", pos)) != wstring::npos) {
-        size_t e = doc.find(L'>', pos);
-        if (e == wstring::npos) break;
-        wstring seg = doc.substr(pos, e - pos + 1);
-        SaveLevel lv;
-        lv.name = getAttrInSeg(seg, L"name");
-        lv.state = getAttrInSeg(seg, L"state");
-        lv.score = parseIntStr(getAttrInSeg(seg, L"score"), -1);
-        lv.quota = parseIntStr(getAttrInSeg(seg, L"quota"), -1);
-        levels.push_back(lv);
-        pos = e + 1;
-    }
-    return true;
-}
-bool unlockAllInSave(const Profile& p, wstring& usedPath, wstring& err) {
-    wstring errPaths;
-    if (!locateUserData(p, usedPath, &errPaths)) {
-        err = L"userdata.ngh не найден.\r\n\r\nПроверенные пути:\r\n" + errPaths;
-        return false;
-    }
-    std::string bytes;
-    if (!readAllBytes(usedPath, bytes)) { err = L"Не удалось прочитать userdata.ngh по пути: " + usedPath; return false; }
-    std::string xored = bytes;
-    for (size_t i = 0; i < xored.size(); i++) xored[i] = (char)((unsigned char)xored[i] ^ 0x2F);
-    wstring doc = decodeXmlBytes(xored);
-    if (doc.find(L"<userdata") == wstring::npos) {
-        err = L"userdata.ngh найден по пути:\r\n" + usedPath + L"\r\n\r\n"
-              L"Но формат зашифрован (Steam/GOG NFH1, не классика XOR 0x2F) — разблокировка эпизодов не поддерживается.";
-        return false;
-    }
-    wstring bak = usedPath + L".bak";
-    if (!fileExists(bak)) CopyFileW(usedPath.c_str(), bak.c_str(), FALSE);
-    const wchar_t* tags[2] = {L"set", L"level"};
-    for (auto* tag : tags) {
-        wstring open = wstring(L"<") + tag;
-        size_t pos = 0;
-        while ((pos = doc.find(open, pos)) != wstring::npos) {
-            wchar_t after = (pos + open.size() < doc.size()) ? doc[pos + open.size()] : L' ';
-            if (after != L' ' && after != L'\t' && after != L'>' && after != L'/') { pos += open.size(); continue; }
-            size_t e = doc.find(L'>', pos);
-            if (e == wstring::npos) break;
-            wstring seg = setAttrInSeg(doc.substr(pos, e - pos + 1), L"state", L"playable");
-            doc.replace(pos, e - pos + 1, seg);
-            pos += seg.size();
-        }
-    }
-    std::string enc = encodeUtf16LeBom(doc);
-    for (size_t i = 0; i < enc.size(); i++) enc[i] = (char)((unsigned char)enc[i] ^ 0x2F);
-    return writeAllBytes(usedPath, enc);
-}
-// --- редактор gameoptions.xml (вкладка «Настройки») ---
-// ----------------------------- слоты/снапшоты сейвов, анти-краш, спидран-оверлей -----------------------------
-wstring savePathFor(const Profile& p) {
-    wstring folder, pathAttr;
-    getAppData(p, folder, pathAttr);
-    wstring docs = documentsDir();
-    if (!folder.empty()) return docs + L"\\JoWooD\\" + folder + L"\\userdata.ngh";
-    return docs + L"\\JoWooD\\" + (p.part == 2 ? L"NFH2" : L"NFH1") + L"\\userdata.ngh";
-}
-wstring savesBaseDir(const Profile& p) { return g_appDir + L"\\backups\\saves\\" + profileKey(p.dir); }
-void snapshotSave(const Profile& p) {
-    wstring src;
-    if (!locateUserData(p, src)) return;
-    wstring dir = savesBaseDir(p) + L"\\snapshots";
-    ensureDir(dir);
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    wchar_t buf[64];
-    swprintf_s(buf, L"snap_%04d%02d%02d-%02d%02d%02d.ngh", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    CopyFileW(src.c_str(), (dir + L"\\" + buf).c_str(), FALSE);
-    std::vector<wstring> names;
-    WIN32_FIND_DATAW fd{};
-    HANDLE hf = FindFirstFileW((dir + L"\\snap_*.ngh").c_str(), &fd);
-    if (hf != INVALID_HANDLE_VALUE) {
-        do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName); } while (FindNextFileW(hf, &fd));
-        FindClose(hf);
-    }
-    std::sort(names.begin(), names.end());
-    while (names.size() > 10) {
-        DeleteFileW((dir + L"\\" + names.front()).c_str());
-        names.erase(names.begin());
-    }
-}
-wstring slotPath(const Profile& p, int n) {
-    return savesBaseDir(p) + L"\\slots\\slot" + std::to_wstring(n) + L"_userdata.ngh";
-}
-bool saveToSlot(const Profile& p, int n) {
-    wstring src;
-    if (!locateUserData(p, src)) return false;
-    std::string bytes;
-    if (!readAllBytes(src, bytes)) return false;
-    wstring dst = slotPath(p, n);
-    ensureDir(parentDir(dst));
-    return writeAllBytes(dst, bytes);
-}
-bool loadFromSlot(const Profile& p, int n) {
-    std::string bytes;
-    if (!readAllBytes(slotPath(p, n), bytes)) return false;
-    wstring target = savePathFor(p);
-    ensureDir(parentDir(target));
-    wstring cur;
-    if (locateUserData(p, cur)) {
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        wchar_t buf[64];
-        swprintf_s(buf, L"pre-load_%04d%02d%02d-%02d%02d%02d.ngh", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        wstring bakDir = savesBaseDir(p) + L"\\snapshots";
-        ensureDir(bakDir);
-        CopyFileW(cur.c_str(), (bakDir + L"\\" + buf).c_str(), FALSE);
-    }
-    return writeAllBytes(target, bytes);
-}
 void ensureGameOptions(const Profile& p) {
     if (isUnityProfile(p)) return;
     wstring folder, pathAttr;
@@ -4689,12 +4178,12 @@ void discordRequestUpdate() {
     g_dcClientId = g.discordClientId;
     if (g_playing) {
         g_dcDetails = L"Играет: " + (p ? p->name : wstring(L"Как достать соседа"));
-        g_dcState = L"Эпизодов на 100%: " + std::to_wstring(episodes100()) + L"/" + std::to_wstring(curCount());
+        g_dcState.clear();
         g_dcHasStart = true;
         g_dcStartUnix = g_sessionStartUnix > 0 ? g_sessionStartUnix : (long long)time(nullptr);
     } else {
         g_dcDetails = L"В лаунчере";
-        g_dcState = p ? (L"Сборка: " + p->name) : L"Как достать соседа";
+        g_dcState.clear();
         g_dcHasStart = false;
         g_dcStartUnix = 0;
     }
@@ -4713,7 +4202,8 @@ std::string buildDiscordPayload(const wstring& details, const wstring& state, bo
     if (clear) {
         j += L",\"activity\":null";
     } else {
-        j += L",\"activity\":{\"details\":\"" + jsonEscape(details) + L"\",\"state\":\"" + jsonEscape(state) + L"\"";
+        j += L",\"activity\":{\"details\":\"" + jsonEscape(details) + L"\"";
+        if (!state.empty()) j += L",\"state\":\"" + jsonEscape(state) + L"\"";
         if (hasStart) j += L",\"timestamps\":{\"start\":" + std::to_wstring(startUnix) + L"}";
         j += L",\"assets\":{\"large_image\":\"house\",\"large_text\":\"Как достать соседа — Fan Launcher\"},\"instance\":true}";
     }
@@ -4869,12 +4359,13 @@ bool controlInsideCard(HWND ctl) {
 // ComCtl32 v5 (приложение не использует манифест v6) не присылает NM_CUSTOMDRAW для
 // msctls_trackbar32, поэтому полосу и бегунок рисуем сами в WM_PAINT/WM_PRINTCLIENT —
 // в обеих темах и в disabled-состоянии. Позиция бегунка всегда берётся из TBM_GETPOS.
-static bool g_trackHover[7] = { false, false, false, false, false, false, false }; // 0 музыка, 1 звук, 2 эпизод, 3..6 снег
+static bool g_trackHover[7] = { false, false, false, false, false, false, false }; // 0 — музыка, 1 — звук, 3..6 — снег (2 свободен)
+static bool g_trackDragging[7] = { false, false, false, false, false, false, false };
+static int g_trackGrab[7] = { 0, 0, 0, 0, 0, 0, 0 }; // grabOffset: клик по бегунку не дёргает его
 
 static int trackIndex(HWND h) {
     if (h == g_goMusicTrack) return 0;
     if (h == g_goMasterTrack) return 1;
-    if (h == g_epTrack) return 2;
     if (h == g_snowTrkCount) return 3;
     if (h == g_snowTrkSpeed) return 4;
     if (h == g_snowTrkWind) return 5;
@@ -5012,6 +4503,46 @@ static void paintTrackbar(HWND hwnd, HDC hdc) {
     }
 }
 
+// Геометрия дорожки — та же, что в paintTrackbar: trackLeft = pad, trackRight = w - pad.
+static int sliderTrackPad() {
+    int thumbW = (std::max)(SC(10), 6);
+    return (std::max)(2, thumbW / 2 + SC(1));
+}
+
+// Позиция из координаты мыши (signed) по границам дорожки; clamped в [minVal, maxVal].
+static int sliderPosFromX(HWND hwnd, int mouseX) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int mn = (int)SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
+    int mx = (int)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+    if (mx < mn) { int t = mn; mn = mx; mx = t; }
+    int pad = sliderTrackPad();
+    int trackLeft = pad, trackRight = w - pad;
+    if (trackRight <= trackLeft) return mn;
+    double frac = (double)(mouseX - trackLeft) / (double)(trackRight - trackLeft);
+    long long pos = (long long)mn + (long long)std::lround(frac * (double)(mx - mn));
+    if (pos < mn) pos = mn;
+    if (pos > mx) pos = mx;
+    return (int)pos;
+}
+
+static int sliderThumbCenterX(HWND hwnd) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int mn = (int)SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
+    int mx = (int)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+    if (mx < mn) { int t = mn; mn = mx; mx = t; }
+    int span = mx > mn ? mx - mn : 1;
+    int pos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+    int t = std::clamp(pos, mn, mx) - mn;
+    int pad = sliderTrackPad();
+    int travel = w - 2 * pad;
+    if (travel < 1) travel = 1;
+    return pad + (int)((long long)travel * t / span);
+}
+
 LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     int idx = trackIndex(hwnd);
     if (idx >= 0) {
@@ -5019,6 +4550,8 @@ LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
         case WM_NCDESTROY:
             RemoveWindowSubclass(hwnd, SliderSubclassProc, 0x51D1);
             g_trackHover[idx] = false;
+            g_trackDragging[idx] = false;
+            g_trackGrab[idx] = 0;
             return DefSubclassProc(hwnd, msg, wp, lp);
         case WM_ERASEBKGND:
             return 1; // фон заливаем сами в WM_PAINT (без белых вспышек)
@@ -5032,7 +4565,28 @@ LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
         case WM_PRINTCLIENT:
             paintTrackbar(hwnd, (HDC)wp);
             return 0;
-        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            if (!IsWindowEnabled(hwnd)) return 0;
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+            const int mouseX = (int)(short)LOWORD(lp); // signed: при x < 0 не превращается в 65535
+            const int thumbW = (std::max)(SC(10), 6);
+            const int thumbCx = sliderThumbCenterX(hwnd);
+            const bool onThumb = (mouseX >= thumbCx - thumbW / 2 && mouseX <= thumbCx + thumbW / 2);
+            const int grab = onThumb ? (mouseX - thumbCx) : 0;
+            // По бегунку сохраняем текущую позицию (используем только смещение захвата),
+            // по полоске — прыжок под курсор. Так клик по бегунку не сдвигает его на ±единицы.
+            const int pos = onThumb ? (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0) : sliderPosFromX(hwnd, mouseX);
+            g_trackDragging[idx] = true;
+            g_trackGrab[idx] = grab;
+            SendMessageW(hwnd, TBM_SETPOS, TRUE, pos);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (HWND par = GetParent(hwnd))
+                SendMessageW(par, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, pos), (LPARAM)hwnd);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
             if (!g_trackHover[idx]) {
                 g_trackHover[idx] = true;
                 TRACKMOUSEEVENT tme{};
@@ -5040,11 +4594,49 @@ LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
                 tme.dwFlags = TME_LEAVE;
                 tme.hwndTrack = hwnd;
                 TrackMouseEvent(&tme);
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
-            break;
+            if (g_trackDragging[idx]) {
+                const int mouseX = (int)(short)LOWORD(lp);
+                const int pos = sliderPosFromX(hwnd, mouseX - g_trackGrab[idx]);
+                const int oldPos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+                if (pos != oldPos) {
+                    SendMessageW(hwnd, TBM_SETPOS, TRUE, pos);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    if (HWND par = GetParent(hwnd))
+                        SendMessageW(par, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, pos), (LPARAM)hwnd);
+                }
+            }
+            return 0; // не отдаём мышь DefSubclassProc (никакого стандартного pageup/pagedown)
+        }
+        case WM_LBUTTONUP: {
+            const bool wasDragging = g_trackDragging[idx];
+            g_trackDragging[idx] = false;
+            g_trackGrab[idx] = 0;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (wasDragging) {
+                const int curPos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+                if (HWND par = GetParent(hwnd))
+                    SendMessageW(par, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, curPos), (LPARAM)hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if (g_trackDragging[idx]) {
+                g_trackDragging[idx] = false;
+                g_trackGrab[idx] = 0;
+                const int curPos = (int)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+                if (HWND par = GetParent(hwnd))
+                    SendMessageW(par, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, curPos), (LPARAM)hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_MOUSELEAVE:
             g_trackHover[idx] = false;
-            break;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_MOUSEWHEEL:
             // comctl32 v5 не крутит трекбар колесом — делаем это сами и уведомляем родителя
             if (IsWindowEnabled(hwnd)) {
@@ -5070,18 +4662,13 @@ LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
         }
     }
     LRESULT res = DefSubclassProc(hwnd, msg, wp, lp);
-    // Бегунок перерисовываем ПОЛНОСТЬЮ после обработки: мышь/клавиатура, TBM_SETPOS, EnableWindow.
+    // Перерисовка после клавиатуры/фокуса/программного TBM_SETPOS/EnableWindow.
     if (idx >= 0) {
         switch (msg) {
-        case WM_LBUTTONDOWN:
-        case WM_LBUTTONUP:
-        case WM_MOUSEMOVE:
-        case WM_MOUSELEAVE:
         case WM_KEYDOWN:
         case WM_KEYUP:
         case WM_SETFOCUS:
         case WM_KILLFOCUS:
-        case WM_CAPTURECHANGED:
         case WM_ENABLE:
         case TBM_SETPOS:
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -5165,16 +4752,11 @@ void applyTheme(bool dark) {
         RedrawWindow(g_main, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
-    // вспомогательные окна (отчёт файлов, превью loading.tga, таблица PB) перекрашиваем тоже
+    // вспомогательные окна (отчёт файлов, таблица PB, настройки снега, окно достижений) перекрашиваем тоже
     if (g_fcDlg) {
         SetClassLongPtrW(g_fcDlg, GCLP_HBRBACKGROUND, (LONG_PTR)(dark ? g_brushDark : g_brushLight));
         applyDwmDarkMode(g_fcDlg, dark);
         RedrawWindow(g_fcDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-    }
-    if (g_tgaDlg) {
-        SetClassLongPtrW(g_tgaDlg, GCLP_HBRBACKGROUND, (LONG_PTR)(dark ? g_brushDark : g_brushLight));
-        applyDwmDarkMode(g_tgaDlg, dark);
-        RedrawWindow(g_tgaDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     if (g_pbDlg) applyDwmDarkMode(g_pbDlg, dark);
     if (g_snowDlg) {
@@ -5183,63 +4765,411 @@ void applyTheme(bool dark) {
         EnumChildWindows(g_snowDlg, EnumComboThemeProc, dark ? 1 : 0);
         RedrawWindow(g_snowDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
+    if (g_achDlg) {
+        applyDwmDarkMode(g_achDlg, dark);
+        RedrawWindow(g_achDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    }
 }
 
-// ----------------------------- достижения -----------------------------
+// ----------------------------- достижения (24, независимы от userdata.ngh) -----------------------------
+// Метаданные: название + описание. Открытость хранится в [Achievements] Ach2_<i> (старые Ach* игнорируются),
+// события — в Ev*, уникальные запущенные сборки — в PlayedProfiles, очередь на показ — в PendingAch.
 struct Achievement { wstring title, hint; bool done; };
-vector<Achievement> getAchievements() {
-    int done = totalDone();
-    bool packOn = false;
-    for (auto& pk : g.packs) if (!pk.installedDir.empty()) packOn = true;
-    return {
-        {L"Первая пакость", L"сделать первую пакость (1 из 100)", done >= 1},
-        {L"Сделал гадость — сердцу радость", L"эпизод 1.1 на 100%", g.epDone[0] >= EPISODES1[0].tricks},
-        {L"Десять пакостей", L"10 пакостей из 100", done >= 10},
-        {L"Первый сезон пройден", L"сезон 1 целиком на 100%", season100(0)},
-        {L"25 пакостей", L"25 пакостей из 100", done >= 25},
-        {L"Второй сезон пройден", L"сезон 2 целиком на 100%", season100(6)},
-        {L"Полсотни", L"50 пакостей из 100", done >= 50},
-        {L"Терпила", L"сосед поймал тебя 10 раз", g.caught >= 10},
-        {L"Час за пакостями", L"1 час в игре", g.totalSec >= 3600},
-        {L"Третий сезон пройден", L"сезон 3 целиком на 100%", season100(10)},
-        {L"10 часов", L"10 часов в игре", g.totalSec >= 10 * 3600},
-        {L"Легенда дома соседа", L"100 из 100 пакостей", done >= TOTAL_TRICKS},
-        {L"Модмейкер", L"установить .bnd-мод или добавить 3 сборки", packOn || g.profiles.size() >= 3},
-        {L"Читатель сейвов", L"прочитать userdata.ngh активной сборки", g_saveParsed && g_saveLevelsTotal > 0},
-        {L"Круизный мститель", L"эпизод 2.1 (КДС2) на 100%", g.epDone2[0] >= EPISODES2[0].tricks},
-        {L"Адские каникулы пройдены", L"все 14 эпизодов КДС2 на 100%", allPart2_100()},
-    };
+static const wchar_t* ACH_TITLES[ACH_COUNT] = {
+    L"Первый запуск", L"Снова в гости", L"Постоянный гость", L"Прописался у соседа",
+    L"Разминка", L"Час за игрой", L"Вечер с соседом", L"Марафонец", L"Легенда дома соседа",
+    L"Коллекционер", L"Архитектор хаоса", L"Модмейкер", L"Безопасность прежде всего",
+    L"Экспериментатор", L"Авантюрист", L"Мультивселенная", L"Ретро-реставратор",
+    L"Инспектор", L"Быстрый старт", L"Смена декораций", L"Новогоднее настроение",
+    L"Метель!", L"Ночной пакостник", L"Скрытый режим"
+};
+static const wchar_t* ACH_HINTS[ACH_COUNT] = {
+    L"Запустить игру впервые — 1 сессия",
+    L"Провести 5 игровых сессий",
+    L"Провести 25 игровых сессий",
+    L"Провести 100 игровых сессий",
+    L"Наиграть 15 минут",
+    L"Наиграть 1 час",
+    L"Наиграть 3 часа",
+    L"Наиграть 10 часов",
+    L"Наиграть 25 часов",
+    L"Добавить в список лаунчера 3 сборки",
+    L"Добавить в список лаунчера 5 сборок",
+    L"Установить .bnd-мод или распаковать/упаковать .bnd",
+    L"Изолировать сейвы сборки",
+    L"Применить мутатор геймплея (gamedata.bnd)",
+    L"Запустить «Случайный челлендж»",
+    L"Поиграть минимум в 2 разные сборки",
+    L"Запустить классическую сборку с DDrawCompat",
+    L"Запустить «Проверить файлы сборки» (CRC32)",
+    L"Создать ярлык игры на рабочем столе",
+    L"Переключить светлую/тёмную тему",
+    L"Включить «Новогодний снег»",
+    L"Включить пресет «Метель» (или 120+ снежинок)",
+    L"Запустить игру ночью (00:00–05:00)",
+    L"Включить «Режим разработчика»"
+};
+
+static bool achConditionMet(int i) {
+    switch (i) {
+    case 0: return g.sessions >= 1;
+    case 1: return g.sessions >= 5;
+    case 2: return g.sessions >= 25;
+    case 3: return g.sessions >= 100;
+    case 4: return g.totalSec >= 900;
+    case 5: return g.totalSec >= 3600;
+    case 6: return g.totalSec >= 10800;
+    case 7: return g.totalSec >= 36000;
+    case 8: return g.totalSec >= 90000;
+    case 9: return g.profiles.size() >= 3;
+    case 10: return g.profiles.size() >= 5;
+    case 11: return g_achEvt[EV_MODDER];
+    case 12: return g_achEvt[EV_ISOLATED];
+    case 13: return g_achEvt[EV_MUTATOR];
+    case 14: return g_achEvt[EV_CHALLENGE];
+    case 15: return g_playedProfiles.size() >= 2;
+    case 16: return g_achEvt[EV_RETRO];
+    case 17: return g_achEvt[EV_INSPECTOR];
+    case 18: return g_achEvt[EV_SHORTCUT];
+    case 19: return g_achEvt[EV_THEME];
+    case 20: return g_achEvt[EV_SNOW] || g_newYearSnow;
+    case 21: return g_achEvt[EV_BLIZZARD] || std::clamp(g_snowCount, 15, 150) >= 120;
+    case 22: return g_achEvt[EV_NIGHT];
+    case 23: return g_achEvt[EV_DEV] || g.developerMode;
+    }
+    return false;
 }
+
+vector<Achievement> getAchievements() {
+    vector<Achievement> v;
+    v.reserve(ACH_COUNT);
+    for (int i = 0; i < ACH_COUNT; i++) v.push_back({ ACH_TITLES[i], ACH_HINTS[i], g_achOpen[i] });
+    return v;
+}
+
 void refreshAchievements() {
     if (g_achList) {
         SendMessageW(g_achList, LB_RESETCONTENT, 0, 0);
-        for (auto& a : getAchievements()) {
-            wstring line = (a.done ? wstring(L"✓  ") : wstring(L"○  ")) + a.title;
-            if (!a.done) line += L"   — " + a.hint;
+        for (int i = 0; i < ACH_COUNT; i++) {
+            wstring line = (g_achOpen[i] ? wstring(L"✓  ") : wstring(L"○  ")) + ACH_TITLES[i];
+            if (!g_achOpen[i]) line += wstring(L"   — ") + ACH_HINTS[i];
             SendMessageW(g_achList, LB_ADDSTRING, 0, (LPARAM)line.c_str());
         }
     }
     if (g_achSummary) {
-        int n = 0; for (auto& a : getAchievements()) if (a.done) n++;
-        SetWindowTextW(g_achSummary, (L"Открыто: " + std::to_wstring(n) + L" / " +
-                                      std::to_wstring(getAchievements().size())).c_str());
+        int n = 0;
+        for (int i = 0; i < ACH_COUNT; i++) if (g_achOpen[i]) n++;
+        SetWindowTextW(g_achSummary, (L"Открыто: " + std::to_wstring(n) + L" / " + std::to_wstring(ACH_COUNT)).c_str());
     }
 }
-void checkAchievements(bool notify) {
-    auto achs = getAchievements();
-    wstring fresh;
-    for (size_t i = 0; i < achs.size(); i++) {
-        wstring key = L"Ach" + std::to_wstring(i);
-        if (achs[i].done && iniGetInt(L"Achievements", key.c_str(), 0) == 0) {
-            iniSetInt(L"Achievements", key.c_str(), 1);
-            fresh += L"• " + achs[i].title + L"\r\n";
+
+static void achSavePending() {
+    wstring s;
+    for (size_t i = 0; i < g_pendingAch.size(); i++) {
+        if (i) s += L",";
+        s += std::to_wstring(g_pendingAch[i]);
+    }
+    iniSet(L"Achievements", L"PendingAch", s);
+}
+
+static bool achIsPending(int idx) {
+    for (int v : g_pendingAch) if (v == idx) return true;
+    return false;
+}
+
+// Пометка события достижения: пишем флаг в ini, помечаем открытие/очередь.
+// Если игра не запущена — checkAchievements сразу покажет попап (пачкой), если запущена — тихо в PendingAch.
+void achMarkEvent(int ev) {
+    if (ev < 0 || ev >= EV_COUNT) return;
+    if (!g_achEvt[ev]) {
+        g_achEvt[ev] = true;
+        iniSetInt(L"Achievements", ACH_EV_KEYS[ev], 1);
+    }
+    checkAchievements(true);
+}
+
+// ---- окно выдачи пачки достижений после окончания сессии ----
+static HWND g_achNextBtn = nullptr, g_achCloseAllBtn = nullptr;
+static HFONT g_achTitleFont = nullptr;
+static int g_achDlgPos = 0;
+constexpr int IDC_ACH_NEXT = 1901, IDC_ACH_CLOSEALL = 1902;
+constexpr wchar_t ACH_POPUP_CLASS[] = L"KDS AchievementPopup";
+
+static int achPopupCount() { return (int)g_pendingAch.size(); }
+
+// Отложенный показ: если лаунчер свёрнут, НЕ центрируемся по GetWindowRect(g_main)
+// (там -32000,-32000) и не открываем модальный попап «в фоне» — очередь остаётся
+// в PendingAch, а показ ждёт WM_SIZE != SIZE_MINIMIZED / WM_ACTIVATE после разворачивания.
+static bool g_achPopupDeferred = false;
+static UINT_PTR g_achShowTimer = 0;
+constexpr UINT_PTR TIMER_ACH_SHOW = 0x5151; // одноразовый таймер: показать пачку через ~250 мс после finishSession
+
+// Рабочая область монитора g_main (rcWork), а не весь экран и не rect свёрнутого окна.
+static bool achWorkRectFor(HWND forWindow, RECT* rcWork) {
+    if (!rcWork) return false;
+    HMONITOR mon = MonitorFromWindow(forWindow ? forWindow : g_main, MONITOR_DEFAULTTONEAREST);
+    if (!mon) mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
+    if (!mon) return false;
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    *rcWork = mi.rcWork;
+    return true;
+}
+
+// Жёстко ставим попап по центру rcWork и клампим (x, y) строго внутрь неё;
+// принудительно поднимаем над g_main: owned-попап и так выше владельца, но страхуемся.
+static void achRepositionAndRaise() {
+    if (!g_achDlg || !IsWindow(g_achDlg)) return;
+    RECT rw{};
+    if (!achWorkRectFor(g_main, &rw)) return;
+    const int rwL = (int)rw.left, rwT = (int)rw.top;
+    const int rwR = (int)rw.right, rwB = (int)rw.bottom;
+    const int cw = SC(480), ch = SC(300);
+    const int w = (std::min)(cw, (std::max)(1, rwR - rwL));
+    const int h = (std::min)(ch, (std::max)(1, rwB - rwT));
+    int x = rwL + ((rwR - rwL) - w) / 2;
+    int y = rwT + ((rwB - rwT) - h) / 2;
+    x = std::clamp(x, rwL, (std::max)(rwL, rwR - w));
+    y = std::clamp(y, rwT, (std::max)(rwT, rwB - h));
+    SetWindowPos(g_achDlg, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Сначала TOPMOST, затем NOTOPMOST: поверх g_main гарантированно, но не прибит к вершине.
+    SetWindowPos(g_achDlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(g_achDlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(g_achDlg);
+    SetForegroundWindow(g_achDlg);
+}
+
+// Корректный порядок закрытия: сначала разблокировать g_main/g_snowDlg, вернуть фокус g_main,
+// и только потом DestroyWindow. Иначе фокус может уйти в другое приложение и g_main
+// остаётся заблокированным (системный звук ошибки при клике).
+static void closeAchievementPopup() {
+    if (!g_achDlg || !IsWindow(g_achDlg)) return;
+    HWND dlg = g_achDlg;
+    if (g_main && IsWindow(g_main)) EnableWindow(g_main, TRUE);
+    if (g_snowDlg && IsWindow(g_snowDlg)) EnableWindow(g_snowDlg, TRUE);
+    if (g_main && IsWindow(g_main)) SetForegroundWindow(g_main);
+    DestroyWindow(dlg);
+}
+
+static void achPopupSync(bool repaint) {
+    if (!g_achDlg) return;
+    int n = achPopupCount();
+    if (n <= 0) return;
+    if (g_achDlgPos < 0) g_achDlgPos = 0;
+    if (g_achDlgPos >= n) g_achDlgPos = n - 1;
+    if (g_achNextBtn) SetWindowTextW(g_achNextBtn, (g_achDlgPos >= n - 1) ? L"Готово" : L"Далее");
+    if (repaint) {
+        // содержимое меняется в том же окне, без пересоздания/мигания
+        InvalidateRect(g_achDlg, nullptr, FALSE);
+        if (g_achNextBtn) InvalidateRect(g_achNextBtn, nullptr, FALSE);
+        if (g_achCloseAllBtn) InvalidateRect(g_achCloseAllBtn, nullptr, FALSE);
+    }
+}
+
+static void achPopupNext() {
+    int n = achPopupCount();
+    if (g_achDlgPos + 1 < n) {
+        g_achDlgPos++;
+        achPopupSync(true);
+    } else if (g_achDlg) {
+        closeAchievementPopup(); // сначала unlock g_main/фокус, потом DestroyWindow
+    }
+}
+
+LRESULT CALLBACK AchievementPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        applyDwmDarkMode(hwnd, g.darkTheme);
+        g_achTitleFont = CreateFontW(-SC(22), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                                     DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        int vw = (int)lrintf((float)rc.right / g_dpiScale), vh = (int)lrintf((float)rc.bottom / g_dpiScale);
+        int bw = 140, bh = 32;
+        g_achNextBtn = mkButton(hwnd, L"Далее", vw - 30 - bw, vh - 30 - bh, bw, bh, IDC_ACH_NEXT);
+        g_achCloseAllBtn = mkButton(hwnd, L"Закрыть все", 30, vh - 30 - 30, 110, 30, IDC_ACH_CLOSEALL);
+        g_achDlgPos = 0;
+        achPopupSync(false);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        int w = rc.right, h = rc.bottom;
+        HBRUSH bg = g.darkTheme ? g_brushDark : g_brushLight;
+        FillRect(hdc, &rc, bg);
+        RECT card{ SC(12), SC(12), w - SC(12), h - SC(12) };
+        HBRUSH cb = CreateSolidBrush(cardBgColor());
+        HPEN bp = CreatePen(PS_SOLID, 1, cardBorderColor());
+        HGDIOBJ oB = SelectObject(hdc, cb);
+        HGDIOBJ oP = SelectObject(hdc, bp);
+        RoundRect(hdc, card.left, card.top, card.right, card.bottom, SC(10), SC(10));
+        SelectObject(hdc, oB); SelectObject(hdc, oP);
+        DeleteObject(cb); DeleteObject(bp);
+        int n = achPopupCount();
+        if (n <= 0) { EndPaint(hwnd, &ps); return 0; }
+        int idx = std::clamp(g_pendingAch[std::clamp(g_achDlgPos, 0, n - 1)], 0, ACH_COUNT - 1);
+        SetBkMode(hdc, TRANSPARENT);
+        {
+            HGDIOBJ oF = SelectObject(hdc, g_font);
+            SetTextColor(hdc, g.darkTheme ? RGB(150, 140, 122) : RGB(128, 112, 88));
+            RECT tr{ SC(30), SC(28), w - SC(150), SC(28) + SC(18) };
+            wstring counter = L"Достижение " + std::to_wstring(g_achDlgPos + 1) + L" из " + std::to_wstring(n);
+            DrawTextW(hdc, counter.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            HGDIOBJ oFB = SelectObject(hdc, g_fontBold);
+            SetTextColor(hdc, COL_ACCENT);
+            RECT ar{ w - SC(150), SC(26), w - SC(30), SC(26) + SC(22) };
+            DrawTextW(hdc, L"ОТКРЫТО!", -1, &ar, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(hdc, oFB);
+            SelectObject(hdc, oF);
         }
+        {
+            HGDIOBJ oF = SelectObject(hdc, g_achTitleFont ? g_achTitleFont : g_fontBold);
+            SetTextColor(hdc, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
+            RECT tr{ SC(30), SC(62), w - SC(30), SC(62) + SC(34) };
+            DrawTextW(hdc, ACH_TITLES[idx], -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(hdc, oF);
+        }
+        {
+            HGDIOBJ oF = SelectObject(hdc, g_font);
+            SetTextColor(hdc, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
+            RECT tr{ SC(30), SC(104), w - SC(30), h - SC(76) };
+            DrawTextW(hdc, ACH_HINTS[idx], -1, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(hdc, oF);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
     }
-    if (notify && !fresh.empty()) {
-        if (g.soundsEnabled) MessageBeep(MB_ICONASTERISK);
-        MessageBoxW(g_main, fresh.c_str(), L"🏆 Новое достижение", MB_OK | MB_ICONINFORMATION);
+    case WM_DISPLAYCHANGE:
+        // смена разрешения/режима: перецентр и жёсткий clamp в новый rcWork, поверх g_main
+        achRepositionAndRaise();
+        return 0;
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDC_ACH_NEXT) {
+            achPopupNext();
+            if (g_achDlg) SetFocus(g_achDlg);
+            return 0;
+        }
+        if (id == IDC_ACH_CLOSEALL || id == IDCANCEL) {
+            if (g_achDlg) closeAchievementPopup(); // unlock + фокус g_main ДО DestroyWindow
+            return 0;
+        }
+        break;
     }
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN || wp == VK_SPACE) {
+            achPopupNext();
+            if (g_achDlg) SetFocus(g_achDlg);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) { closeAchievementPopup(); return 0; }
+        break;
+    case WM_CLOSE:
+        closeAchievementPopup();
+        return 0;
+    case WM_DESTROY: {
+        // «Готово» / «Закрыть все» / закрытие окна — очищаем PendingAch и сохраняем
+        g_pendingAch.clear();
+        iniSet(L"Achievements", L"PendingAch", L"");
+        g_achDlg = nullptr;
+        g_achNextBtn = nullptr;
+        g_achCloseAllBtn = nullptr;
+        if (g_achTitleFont) { DeleteObject(g_achTitleFont); g_achTitleFont = nullptr; }
+        if (g_snowDlg && IsWindow(g_snowDlg)) EnableWindow(g_snowDlg, TRUE);
+        if (g_main) EnableWindow(g_main, TRUE);
+        if (!g_appClosing && g_main) SetForegroundWindow(g_main); // фокус возвращаем главному окну, не снег-диалогу
+        refreshAchievements();
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void showAchievementPopup() {
+    if (g_achDlg || g_pendingAch.empty()) return;
+    if (!g_main || !IsWindow(g_main)) return;
+
+    // Не открываем модальный попап на свёрнутом g_main: GetWindowRect там -32000,-32000,
+    // и попап уезжает за пределы экрана. Очередь уже в PendingAch; покажем при
+    // разворачивании/активации (WM_SIZE != SIZE_MINIMIZED / WM_ACTIVATE).
+    if (IsIconic(g_main)) { g_achPopupDeferred = true; return; }
+    RECT rw{};
+    if (!achWorkRectFor(g_main, &rw)) { g_achPopupDeferred = true; return; }
+
+    static bool clsRegistered = false;
+    if (!clsRegistered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = AchievementPopupWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = ACH_POPUP_CLASS;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+        wc.hIconSm = wc.hIcon;
+        RegisterClassExW(&wc);
+        clsRegistered = true;
+    }
+    const int cw = SC(480), ch = SC(300);
+    const int rwL = (int)rw.left, rwT = (int)rw.top;
+    const int rwR = (int)rw.right, rwB = (int)rw.bottom;
+    const int w = (std::min)(cw, (std::max)(1, rwR - rwL));
+    const int h = (std::min)(ch, (std::max)(1, rwB - rwT));
+    int x = rwL + ((rwR - rwL) - w) / 2;
+    int y = rwT + ((rwB - rwT) - h) / 2;
+    x = std::clamp(x, rwL, (std::max)(rwL, rwR - w));
+    y = std::clamp(y, rwT, (std::max)(rwT, rwB - h));
+
+    bool snowWasEnabled = g_snowDlg && IsWindow(g_snowDlg) && IsWindowEnabled(g_snowDlg);
+    if (snowWasEnabled) EnableWindow(g_snowDlg, FALSE); // «Настройки снега» тоже блокируем, пока открыт попап
+    if (g_main && IsWindow(g_main)) EnableWindow(g_main, FALSE); // модальное по отношению к главному окну
+
+    // Настоящий Win32 owner = g_main (без WS_CHILD): owned-попап физически не может
+    // уйти в Z-order ниже владельца, а GetWindow(g_achDlg, GW_OWNER) == g_main.
+    g_achDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, ACH_POPUP_CLASS, L"Новое достижение",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y, w, h, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_achDlg) {
+        if (g_main && IsWindow(g_main)) EnableWindow(g_main, TRUE);
+        if (snowWasEnabled && g_snowDlg && IsWindow(g_snowDlg)) EnableWindow(g_snowDlg, TRUE);
+        g_achPopupDeferred = false;
+        return;
+    }
+    if (GetWindow(g_achDlg, GW_OWNER) != g_main)
+        SetWindowLongPtrW(g_achDlg, GWLP_HWNDPARENT, (LONG_PTR)g_main);
+    // WM_CREATE уже создал кнопку с текстом «Далее»; g_achDlg появляется только после
+    // возврата CreateWindowExW, поэтому приводим текст/перерисовку после создания окна.
+    achPopupSync(true);
+    applyDwmDarkMode(g_achDlg, g.darkTheme);
+    ShowWindow(g_achDlg, SW_SHOW);
+    achRepositionAndRaise(); // центр в rcWork + clamp + topmost/not topmost + Bring/SetForeground
+    SetFocus(g_achDlg);
+    if (g.soundsEnabled) MessageBeep(MB_ICONASTERISK); // один аккуратный звук на всю пачку
+}
+
+// Проверка/пометка открытых. При autoShow попап показывается, только если игра НЕ запущена
+// (и не открыто другое окно/не стартовая пауза). Во время игры достижения копятся в PendingAch.
+void checkAchievements(bool autoShow) {
+    bool changed = false;
+    for (int i = 0; i < ACH_COUNT; i++) {
+        if (g_achOpen[i] || !achConditionMet(i)) continue;
+        g_achOpen[i] = true;
+        iniSetInt(L"Achievements", (L"Ach2_" + std::to_wstring(i)).c_str(), 1);
+        if (!achIsPending(i)) g_pendingAch.push_back(i);
+        changed = true;
+    }
+    if (changed) achSavePending();
     refreshAchievements();
+    if (g_achDlg) {
+        // окно уже открыто — второе не создаём, просто обновляем счётчик/кнопку в текущем
+        if (changed) achPopupSync(true);
+        return;
+    }
+    if (autoShow && g_achShowReady && !g_playing && !g_hasProc && !g_appClosing && !g_achHoldPopup &&
+        !g_fcDlg && !g_pendingAch.empty())
+        showAchievementPopup();
 }
 
 // ----------------------------- карточки (BS_GROUPBOX -> плоские карточки) -----------------------------
@@ -5478,6 +5408,11 @@ LRESULT CALLBACK CheckSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
         st.pressed = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_SETTEXT: {
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return r;
+    }
     case WM_ENABLE:
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -5647,6 +5582,12 @@ LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
         st.pressed = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0; // без DefSubclassProc — системная рамка фокуса не рисуется
+    case WM_SETTEXT: {
+        // Смена подписи («Далее» -> «Готово» и т.п.): обновляем текст и сразу перерисовываем.
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return r;
+    }
     case WM_ENABLE:
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0; // без DefSubclassProc — системная отрисовка не поверх нашей кнопки
@@ -5753,7 +5694,7 @@ LRESULT CALLBACK TabSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
         NMHDR* nm = (NMHDR*)lp;
         if (nm->hwndFrom == hwnd && nm->code == TCN_SELCHANGE) {
             int idx = TabCtrl_GetCurSel(hwnd);
-            if (idx >= 0 && idx < 5) {
+            if (idx >= 0 && idx < 4) {
                 showPage(idx);
                 InvalidateRect(hwnd, nullptr, TRUE);
                 UpdateWindow(hwnd);
@@ -5961,21 +5902,16 @@ wstring comboText(HWND c) {
     SendMessageW(c, CB_GETLBTEXT, i, (LPARAM)buf);
     return buf;
 }
-static void updateSaveButtonsState();
 void showPage(int idx) {
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 4; i++)
         if (g_panels[i]) ShowWindow(g_panels[i], i == idx ? SW_SHOW : SW_HIDE);
-    // Версия — только на вкладке «Настройки» (индекс 4)
-    if (g_verLabel) ShowWindow(g_verLabel, idx == 4 ? SW_SHOW : SW_HIDE);
-    // Чекбокс «Новогодний снег» и кнопка «...» — только на вкладке «Настройки»
-    if (g_chkSnow) ShowWindow(g_chkSnow, idx == 4 ? SW_SHOW : SW_HIDE);
-    if (g_btnSnowSettings) ShowWindow(g_btnSnowSettings, idx == 4 ? SW_SHOW : SW_HIDE);
-    if (idx == 2) updateSaveButtonsState(); // вкладка «Эпизоды и статистика»
+    // «Настройки» — индекс 3: версия, чекбокс снега, кнопка «...» (остальные контролы скрываются вместе с панелью)
+    if (g_verLabel) ShowWindow(g_verLabel, idx == 3 ? SW_SHOW : SW_HIDE);
+    if (g_chkSnow) ShowWindow(g_chkSnow, idx == 3 ? SW_SHOW : SW_HIDE);
+    if (g_btnSnowSettings) ShowWindow(g_btnSnowSettings, idx == 3 ? SW_SHOW : SW_HIDE);
 }
 
 // ----------------------------- UI: списки -----------------------------
-void fillEpisodeList();
-void refreshStatsLabels();
 void fillProfileCombo() {
     if (!g_profileCombo) return;
     SendMessageW(g_profileCombo, CB_RESETCONTENT, 0, 0);
@@ -6045,7 +5981,8 @@ void refreshAllLists() {
     fillProfileCombo(); fillProfileList(); fillPackList(); updateProfileLabel();
     updateModInfoForIndex(g.activeProfile);
     if (g_noteEdit) { Profile* ap = activeProfile(); SetWindowTextW(g_noteEdit, ap ? ap->note.c_str() : L""); }
-    fillEpisodeList(); refreshStatsLabels(); discordRequestUpdate();
+    discordRequestUpdate();
+    checkAchievements(true); // если игра не запущена — покажет попап сразу (во время игры — только в PendingAch)
 }
 void removeProfileAt(int idx) {
     if (idx < 0 || idx >= (int)g.profiles.size()) return;
@@ -6063,85 +6000,7 @@ void removeProfileAt(int idx) {
         if (!pk.installedDir.empty() && lower(pk.installedDir) == dirLower) pk.installedDir.clear();
     saveData();
     refreshAllLists();
-    checkAchievements(false);
-}
-
-// ----------------------------- статистика / эпизоды -----------------------------
-wstring epStatus(int i) {
-    const Episode* eps = curEpisodes();
-    int* done = curDoneArr();
-    if (done[i] >= eps[i].tricks) return L"100% зрителей 🏆";
-    if (done[i] == 0) return L"не начат";
-    return std::to_wstring(done[i] * 100 / eps[i].tricks) + L"% пакостей";
-}
-void fillEpisodeRow(int i) {
-    if (!g_epList) return;
-    const Episode* eps = curEpisodes();
-    int* done = curDoneArr();
-    // NB: не передаём .data() временных строк в макрос ListView_SetItemText —
-    // он вычисляет аргумент дважды, и временный объект умирает раньше вызова.
-    wstring doneTxt = std::to_wstring(done[i]) + L" / " + std::to_wstring(eps[i].tricks);
-    wstring ratingTxt = eps[i].minRating > 0 ? (std::to_wstring(eps[i].minRating) + L"%") : L"—";
-    wstring statusTxt = epStatus(i);
-    ListView_SetItemText(g_epList, i, 1, (LPWSTR)doneTxt.data());
-    ListView_SetItemText(g_epList, i, 2, (LPWSTR)ratingTxt.data());
-    ListView_SetItemText(g_epList, i, 3, (LPWSTR)statusTxt.data());
-}
-void fillEpisodeList() {
-    if (!g_epList) return;
-    g_selEp = std::clamp(g_selEp, 0, curCount() - 1);
-    if (g_epGroupBox)
-        SetWindowTextW(g_epGroupBox, curPart() == 3 ? L"Эпизоды Back From Hell · сделано пакостей из максимума"
-                                 : curPart() == 2 ? L"Эпизоды КДС2 · сделано пакостей из максимума"
-                                                  : L"Эпизоды КДС1 · сделано пакостей из максимума");
-    const Episode* eps = curEpisodes();
-    ListView_DeleteAllItems(g_epList);
-    for (int i = 0; i < curCount(); i++) {
-        wstring name = wstring(eps[i].code) + L"  " + eps[i].name;
-        LVITEMW it{};
-        it.mask = LVIF_TEXT; it.iItem = i; it.iSubItem = 0;
-        it.pszText = (LPWSTR)name.data();
-        ListView_InsertItem(g_epList, &it);
-        fillEpisodeRow(i);
-    }
-    ListView_SetItemState(g_epList, g_selEp, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-}
-void refreshStatsLabels() {
-    if (g_statsSummary) {
-        long long avg = g.sessions > 0 ? g.totalSec / g.sessions : 0;
-        wstring s = L"Всего в игре: " + fmtDuration(g.totalSec) +
-                    L"    ·    Сессий: " + std::to_wstring(g.sessions) +
-                    L"    ·    Средняя: " + fmtDuration(avg) + L"\r\n" +
-                    L"Последняя игра: " + g.lastPlayed +
-                    L"    ·    Пакостей: " + std::to_wstring(totalDoneCur()) + L" / " + std::to_wstring(totalTricksCur()) +
-                    L"    ·    Эпизодов на 100%: " + std::to_wstring(episodes100()) + L" / " + std::to_wstring(curCount()) +
-                    L"    ·    Раз поймали: " + std::to_wstring(g.caught);
-        SetWindowTextW(g_statsSummary, s.c_str());
-    }
-    if (g_epProgress) {
-        SendMessageW(g_epProgress, PBM_SETRANGE, 0, MAKELPARAM(0, totalTricksCur()));
-        SendMessageW(g_epProgress, PBM_SETPOS, totalDoneCur(), 0);
-    }
-    if (g_caughtVal) SetWindowTextW(g_caughtVal, std::to_wstring(g.caught).c_str());
-    {
-        const Episode* eps = curEpisodes();
-        int* done = curDoneArr();
-        if (g_epLabel) {
-            SetWindowTextW(g_epLabel, (wstring(eps[g_selEp].code) + L" «" + eps[g_selEp].name +
-                                      L"»: " + std::to_wstring(done[g_selEp]) + L" / " +
-                                      std::to_wstring(eps[g_selEp].tricks) + L" пакостей").c_str());
-        }
-        if (g_epTrack) {
-            SendMessageW(g_epTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, eps[g_selEp].tricks));
-            SendMessageW(g_epTrack, TBM_SETPOS, TRUE, done[g_selEp]);
-            InvalidateRect(g_epTrack, nullptr, FALSE);
-        }
-    }
-    discordRequestUpdate();
-}
-void setEpisodeDone(int v) {
-    curDoneArr()[g_selEp] = std::clamp(v, 0, curEpisodes()[g_selEp].tricks);
-    saveData(); fillEpisodeRow(g_selEp); refreshStatsLabels(); checkAchievements(true);
+    checkAchievements(true);
 }
 
 // ----------------------------- страницы -----------------------------
@@ -6180,68 +6039,6 @@ static void updateUnityControlsState() {
     en(g_goMasterVal);
     if (g_goMusicTrack) InvalidateRect(g_goMusicTrack, nullptr, FALSE);
     if (g_goMasterTrack) InvalidateRect(g_goMasterTrack, nullptr, FALSE);
-}
-
-// Быстрая (без MessageBox) проверка: зашифрован ли userdata.ngh форматом Steam/GOG NFH1.
-// Возвращает true, если файл найден, но не расшифровывается XOR 0x2F/plain/deflate.
-static bool isSaveEncrypted(const Profile& p) {
-    wstring path;
-    wstring errPaths;
-    if (!locateUserData(p, path, &errPaths)) return false; // файла нет — не считаем зашифрованным
-    std::string bytes;
-    if (!readAllBytes(path, bytes)) return false;
-    if (bytes.size() < 16) return false;
-    // заголовок B2 2E CD 55… — 징 Steam/GOG NFH1 зашифрованного формата
-    if (bytes[0] == 0xB2 && bytes[1] == 0x2E && bytes[2] == 0xCD && bytes[3] == 0x55) return true;
-    // иначе пробуем XOR 0x2F → ищем <userdata
-    std::string xored = bytes;
-    for (size_t i = 0; i < xored.size(); i++) xored[i] = (char)((unsigned char)xored[i] ^ 0x2F);
-    wstring doc = decodeXmlBytes(xored);
-    if (doc.find(L"<userdata") != wstring::npos) return false; // классика, расшифровывается
-    // пробуем открытый XML
-    doc = decodeXmlBytes(bytes);
-    if (doc.find(L"<userdata") != wstring::npos) return false;
-    return true; // не удалось расшифровать — считаем зашифрованным
-}
-
-// Состояние кнопок сейвов/слотов на вкладке «Эпизоды и статистика».
-static void updateSaveButtonsState() {
-    bool unity = false;
-    bool encrypted = false;
-    if (auto* pr = activeProfile()) {
-        unity = isUnityProfile(*pr);
-        if (!unity) encrypted = isSaveEncrypted(*pr);
-    }
-    auto en = [](HWND h, bool v) { if (h) EnableWindow(h, v); };
-    if (unity) {
-        en(g_btnSaveRead, false);
-        en(g_btnSaveUnlock, false);
-        en(g_btnSaveLevels, false);
-        en(g_btnSlotSave, false);
-        en(g_btnSlotLoad, false);
-        en(g_btnSnapFolder, false);
-        en(g_slotCombo, false);
-        if (g_saveInfo)
-            SetWindowTextW(g_saveInfo, L"Unity-ремастер: сейвы userdata.ngh и .bnd не используются.");
-    } else if (encrypted) {
-        en(g_btnSaveRead, false);
-        en(g_btnSaveUnlock, false);
-        en(g_btnSaveLevels, true);
-        en(g_btnSlotSave, true);
-        en(g_btnSlotLoad, true);
-        en(g_btnSnapFolder, true);
-        en(g_slotCombo, true);
-        if (g_saveInfo)
-            SetWindowTextW(g_saveInfo, L"Переиздание Steam/GOG NFH1 — формат userdata.ngh зашифрован (не поддерживается).");
-    } else {
-        en(g_btnSaveRead, true);
-        en(g_btnSaveUnlock, true);
-        en(g_btnSaveLevels, true);
-        en(g_btnSlotSave, true);
-        en(g_btnSlotLoad, true);
-        en(g_btnSnapFolder, true);
-        en(g_slotCombo, true);
-    }
 }
 
 void createGamePage(HWND p) {
@@ -6481,54 +6278,10 @@ void createModsPage(HWND p) {
     mkButton(p, L"Убрать", 704, 418, 120, 30, ID_PACK_REMOVE);
 }
 
-void createStatsPage(HWND p) {
-    g_statsSummary = mkStatic(p, L"", 12, 8, 824, 48);
-    g_epProgress = mk(p, PROGRESS_CLASSW, L"", 12, 54, 824, 18, ID_EPPROGRESS,
-                      WS_CHILD | WS_VISIBLE | PBS_SMOOTH);
-    SendMessageW(g_epProgress, PBM_SETRANGE, 0, MAKELPARAM(0, TOTAL_TRICKS));
-    applyProgressTheme(g_epProgress);
-
-    g_epGroupBox = mk(p, L"BUTTON", L"Эпизоды КДС1 · сделано пакостей из максимума", 12, 80, 824, 252, 0,
-       WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
-    g_epList = makeList(p, ID_EPLIST, 24, 104, 800, 170);
-    addCol(g_epList, 0, L"Эпизод", 355); addCol(g_epList, 1, L"Пакости", 110);
-    addCol(g_epList, 2, L"Проходной рейтинг", 150); addCol(g_epList, 3, L"Статус", 160);
-    g_epLabel = mkStatic(p, L"", 24, 282, 500, 20);
-    g_epTrack = mk(p, TRACKBAR_CLASSW, L"", 24, 304, 520, 24, ID_EPTRACK,
-                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS);
-    SendMessageW(g_epTrack, TBM_SETTICFREQ, 1, 0);
-    SendMessageW(g_epTrack, TBM_SETRANGE, TRUE, MAKELPARAM(0, 0));
-    SendMessageW(g_epTrack, TBM_SETPOS, TRUE, 0);
-    SetWindowSubclass(g_epTrack, SliderSubclassProc, 0x51D1, 0);
-    mkButton(p, L"−", 556, 304, 36, 26, ID_EPMINUS);
-    mkButton(p, L"+", 598, 304, 36, 26, ID_EPPLUS);
-    mkButton(p, L"100% зрителей", 642, 302, 170, 28, ID_EP100);
-
-    mk(p, L"BUTTON", L"Счётчики", 12, 338, 824, 58, 0, WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
-    mkStatic(p, L"Раз сосед поймал Вуди:", 24, 358, 220, 20);
-    mkButton(p, L"−", 250, 356, 36, 26, ID_CNT_MINUS);
-    g_caughtVal = mkStatic(p, L"0", 294, 360, 80, 22, SS_CENTER);
-    SendMessageW(g_caughtVal, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-    mkButton(p, L"+", 382, 356, 36, 26, ID_CNT_PLUS);
-    mkStatic(p, L"Пакости и эпизоды на 100% считаются сами из списка эпизодов выше.", 440, 360, 380, 20);
-    g_btnSaveRead = mkButton(p, L"📁 Прочитать сейв сборки (userdata.ngh)", 12, 404, 300, 26, ID_SAVE_READ);
-    g_btnSaveUnlock = mkButton(p, L"🔓 Разблокировать все эпизоды в сейве…", 324, 404, 340, 26, ID_SAVE_UNLOCK);
-    g_btnSaveLevels = mkButton(p, L"Уровни из .bnd", 676, 404, 140, 26, ID_SAVE_LEVELS);
-    mkStatic(p, L"Слот сейва:", 12, 438, 90, 20);
-    const wchar_t* slotNames[] = {L"Основной", L"Слот 2", L"Слот 3"};
-    g_slotCombo = mk(p, L"COMBOBOX", L"", 106, 434, 150, 80, ID_SLOT_COMBO,
-                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_OWNERDRAWVARIABLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL);
-    comboFill(g_slotCombo, slotNames, 3, slotNames[std::clamp(g.saveSlot, 1, 3) - 1]);
-    g_btnSlotSave = mkButton(p, L"Сохранить в слот", 266, 434, 180, 26, ID_SLOT_SAVE);
-    g_btnSlotLoad = mkButton(p, L"Загрузить слот", 456, 434, 180, 26, ID_SLOT_LOAD);
-    g_btnSnapFolder = mkButton(p, L"Папка снимков…", 646, 434, 170, 26, ID_SNAP_FOLDER);
-    g_saveInfo = mkStatic(p, L"Сейв активной сборки не прочитан.", 12, 464, 824, 20, SS_PATHELLIPSIS);
-}
-
 void createAchPage(HWND p) {
-    g_achSummary = mkStatic(p, L"Открыто: 0 / 17", 12, 10, 400, 22);
+    g_achSummary = mkStatic(p, L"Открыто: 0 / 24", 12, 10, 400, 22);
     SendMessageW(g_achSummary, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-    mkStatic(p, L"часть открывается сама — от пакостей, эпизодов на 100% и времени", 420, 12, 416, 20);
+    mkStatic(p, L"за время, сборки, моды и настройки; выдача — пачкой после сессии", 420, 12, 416, 20);
     g_achList = mk(p, L"LISTBOX", L"", 12, 40, 824, 400, ID_ACHLIST,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LBS_NOINTEGRALHEIGHT | WS_VSCROLL |
                    LBS_OWNERDRAWFIXED | LBS_HASSTRINGS);
@@ -6719,8 +6472,6 @@ bool shortcutTargetIs(const wstring& linkPath, const wstring& exePath) {
     return same;
 }
 
-void refreshStatsLabelsAfterPlay();
-
 void finishSession(bool terminate) {
     if (!g_hasProc) return;
     if (terminate && WaitForSingleObject(g_proc.hProcess, 0) != WAIT_OBJECT_0)
@@ -6744,7 +6495,6 @@ void finishSession(bool terminate) {
     {
         Profile* ap = activeProfile();
         if (ap) {
-            snapshotSave(*ap); // авто-снапшот сейва после сессии (последние 10)
             SYSTEMTIME st2{};
             GetLocalTime(&st2);
             wchar_t tbuf[512];
@@ -6762,8 +6512,17 @@ void finishSession(bool terminate) {
     // т.к. пользователь мог переключить профиль во время игры.
     if (g_srPendingRollback && !g_srChallengeProfileDir.empty())
         rollbackPendingChallenge();
-    refreshStatsLabels();
-    checkAchievements(true);
+    // Строго после окончания сессии (игра уже закрыта): сначала тихо помечаем достижения,
+    // затем показываем пачку через одноразовый таймер ~250 мс (без Sleep!), чтобы DDrawCompat/
+    // DirectDraw успел вернуть разрешение рабочего стола 800x600 -> 1920x1080. Попап при
+    // создании центрируется в rcWork монитора g_main и жёстко клампится в неё; если g_main
+    // свёрнут, показ откладывается до WM_SIZE/WM_ACTIVATE (очередь остаётся в PendingAch).
+    checkAchievements(false);
+    if (!g_achDlg && !g_pendingAch.empty()) {
+        g_achShowReady = true;
+        if (g_achShowTimer) KillTimer(g_main, TIMER_ACH_SHOW);
+        g_achShowTimer = SetTimer(g_main, TIMER_ACH_SHOW, 250, nullptr);
+    }
 }
 
 void togglePlay() {
@@ -6807,6 +6566,26 @@ void togglePlay() {
     g_startedTick = GetTickCount64();
     g_sessionStartUnix = (long long)time(nullptr);
     discordRequestUpdate();
+    // достижения: уникальные запущенные сборки, ночной запуск, классика с DDrawCompat (тихо)
+    {
+        wstring pkey = profileKey(p->dir);
+        bool seen = false;
+        for (auto& k : g_playedProfiles) if (k == pkey) { seen = true; break; }
+        if (!seen) {
+            g_playedProfiles.push_back(pkey);
+            wstring joined;
+            for (size_t i = 0; i < g_playedProfiles.size(); i++) { if (i) joined += L","; joined += g_playedProfiles[i]; }
+            iniSet(L"Achievements", L"PlayedProfiles", joined);
+        }
+        SYSTEMTIME st{}; GetLocalTime(&st);
+        if (st.wHour < 5) {
+            if (!g_achEvt[EV_NIGHT]) { g_achEvt[EV_NIGHT] = true; iniSetInt(L"Achievements", ACH_EV_KEYS[EV_NIGHT], 1); }
+        }
+        if (!isUnityProfile(*p) && fileExists(parentDir(full) + L"\\ddraw.dll")) {
+            if (!g_achEvt[EV_RETRO]) { g_achEvt[EV_RETRO] = true; iniSetInt(L"Achievements", ACH_EV_KEYS[EV_RETRO], 1); }
+        }
+        checkAchievements(true); // g_playing уже true -> тихо в PendingAch до конца сессии
+    }
     if (g.developerMode && g.speedrunEnabled) srArm();
     if (g.soundsEnabled) MessageBeep(MB_OK);
     SetWindowTextW(g_playBtn, L"■  Завершить");
@@ -6820,17 +6599,10 @@ void exportJson() {
     wstring j = L"{\r\n";
     j += L"  \"totalSec\": " + std::to_wstring(g.totalSec) + L", \"sessions\": " + std::to_wstring(g.sessions) +
          L", \"lastPlayed\": \"" + jsonEscape(g.lastPlayed) + L"\",\r\n";
-    j += L"  \"gamePart\": " + std::to_wstring(curPart()) +
-         L", \"tricksDone\": " + std::to_wstring(totalDoneCur()) + L", \"totalTricks\": " + std::to_wstring(totalTricksCur()) +
-         L", \"episodes100\": " + std::to_wstring(episodes100()) + L", \"caught\": " + std::to_wstring(g.caught) + L",\r\n  \"episodes\": [";
-    {
-        const Episode* eps = curEpisodes();
-        int* done = curDoneArr();
-        for (int i = 0; i < curCount(); i++) {
-            if (i) j += L", ";
-            j += L"{\"code\": \"" + jsonEscape(eps[i].code) + L"\", \"name\": \"" + jsonEscape(eps[i].name) +
-                 L"\", \"done\": " + std::to_wstring(done[i]) + L", \"total\": " + std::to_wstring(eps[i].tricks) + L"}";
-        }
+    j += L"  \"achievements\": [";
+    for (int i = 0; i < ACH_COUNT; i++) {
+        if (i) j += L", ";
+        j += L"{\"title\": \"" + jsonEscape(ACH_TITLES[i]) + L"\", \"done\": " + (g_achOpen[i] ? L"true" : L"false") + L"}";
     }
     j += L"],\r\n  \"profiles\": [";
     for (size_t i = 0; i < g.profiles.size(); i++) {
@@ -6852,15 +6624,24 @@ void exportJson() {
     else MessageBoxW(g_main, L"Не удалось записать файл экспорта.", L"Ошибка", MB_OK | MB_ICONERROR);
 }
 void resetStats() {
-    if (MessageBoxW(g_main, L"Сбросить время, пакости по эпизодам, счётчик «поймали» и достижения?\r\n"
+    if (MessageBoxW(g_main, L"Сбросить время, сессии и достижения?\r\n"
                             L"Сборки и .bnd-моды в списке останутся (файлы игры не трогаем).",
                     L"Сброс статистики", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-    g.totalSec = 0; g.sessions = 0; g.lastPlayed = L"—"; g.caught = 0;
-    for (int i = 0; i < 14; i++) g.epDone[i] = 0;
-    for (int i = 0; i < 14; i++) g.epDone2[i] = 0;
-    for (int i = 0; i < 28; i++) g.epDone3[i] = 0;
-    for (int i = 0; i < 16; i++) iniSetInt(L"Achievements", (L"Ach" + std::to_wstring(i)).c_str(), 0);
-    saveData(); fillEpisodeList(); refreshStatsLabels(); refreshAchievements();
+    g.totalSec = 0; g.sessions = 0; g.lastPlayed = L"—";
+    for (int i = 0; i < ACH_COUNT; i++) {
+        g_achOpen[i] = false;
+        iniSetInt(L"Achievements", (L"Ach2_" + std::to_wstring(i)).c_str(), 0);
+    }
+    for (int i = 0; i < EV_COUNT; i++) {
+        g_achEvt[i] = false;
+        iniSetInt(L"Achievements", ACH_EV_KEYS[i], 0);
+    }
+    g_playedProfiles.clear();
+    iniSet(L"Achievements", L"PlayedProfiles", L"");
+    g_pendingAch.clear();
+    iniSet(L"Achievements", L"PendingAch", L"");
+    saveData();
+    refreshAchievements();
     MessageBoxW(g_main, L"Чистый старт. Доставай соседа!", L"Готово", MB_OK | MB_ICONINFORMATION);
 }
 
@@ -6896,7 +6677,7 @@ static void snowApplyLive(bool saveIniNow) {
         RECT br = SnowBannerRect();
         InvalidateRect(g_main, &br, FALSE);
     }
-    if (saveIniNow) saveData();
+    if (saveIniNow) { saveData(); checkAchievements(true); } // в т.ч. «Метель!» (SnowCount >= 120) — после отпускания/пресета
 }
 
 static void snowApplyPreset(int count, int speed, int wind, int size, bool sparkles) {
@@ -7164,7 +6945,7 @@ void createSettingsPage(HWND p) {
     // (310..390): 24..824 x 331..385 — отступы по 12 px слева/справа, 5 px снизу, 4 строки по 13 px.
     mkStatic(p,
              L"Fan Launcher в стиле лаунчера Heroes 3 HD — но для «Как достать соседа» и её модов.\r\n"
-             L"• ddraw.dll вшит в exe; .bnd-моды — с бэкапом в папке backups, сейвы читаются во вкладке «Эпизоды».\r\n"
+             L"• ddraw.dll вшит в exe; .bnd-моды — с бэкапом в папке backups, изоляция сейвов и бэкапы — во вкладке «Моды и сборки».\r\n"
              L"• Discord: Client ID приложения и иконка `house` в Rich Presence → Art Assets.\r\n"
              L"Фанатский проект, не аффилирован с JoWooD / THQ Nordic / HandyGames.",
              24, 331, 800, 54);
@@ -7519,6 +7300,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_APP_UPDATE_DONE: updateDoneUi(); return 0;
     case WM_APP_DOWNLOAD_DONE: downloadDoneUi(); return 0;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) {
+            if (g_achDlg) achRepositionAndRaise();
+            else if (g_achPopupDeferred && !g_achDlg && !g_playing && !g_hasProc &&
+                     !g_appClosing && !g_fcDlg && !g_pendingAch.empty() && g_achShowReady) {
+                g_achPopupDeferred = false;
+                showAchievementPopup();
+            }
+        }
+        break;
+    case WM_ACTIVATE:
+        if (wp == WA_ACTIVE || wp == WA_CLICKACTIVE) {
+            if (g_achDlg) achRepositionAndRaise();
+            else if (g_achPopupDeferred && !g_achDlg && !g_playing && !g_hasProc &&
+                     !g_appClosing && !g_fcDlg && !g_pendingAch.empty() && g_achShowReady) {
+                g_achPopupDeferred = false;
+                showAchievementPopup();
+            }
+        }
+        break;
+    case WM_DISPLAYCHANGE:
+        if (g_achDlg) achRepositionAndRaise();
+        break;
     case WM_ENTERSIZEMOVE:
         g_snowInSizeMove = true;
         break;
@@ -7626,7 +7430,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 FillRect(hdc, &bar, acc);
                 DeleteObject(acc);
             }
-            const wchar_t* buf = (dis->itemID >= 0 && dis->itemID < 5) ? TAB_NAMES[dis->itemID] : L"";
+            const wchar_t* buf = (dis->itemID >= 0 && dis->itemID < 4) ? TAB_NAMES[dis->itemID] : L"";
             HFONT f = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
             HGDIOBJ oF = f ? SelectObject(hdc, f) : nullptr;
             SetBkMode(hdc, TRANSPARENT);
@@ -7651,6 +7455,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DROPFILES: {
+        g_achHoldPopup = true; // попапы достижений — после завершения drag&drop и его сообщений
         HDROP hDrop = (HDROP)wp;
         UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
         int added = 0;
@@ -7712,13 +7517,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             fillPackList();
             if (MessageBoxW(hwnd, L"Найдены .bnd-файлы. Установить их как мод на активную сборку?\r\n(оригинальные .bnd будут сохранены в backups\\)",
                             L"Drag & Drop", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                for (int idx : newPackIdx) installPack(idx);
+                bool anyInstalled = false;
+                for (int idx : newPackIdx) if (installPack(idx)) anyInstalled = true;
                 fillPackList();
+                if (anyInstalled) achMarkEvent(EV_MODDER);
             }
         } else if (added > 0) {
             MessageBoxW(hwnd, (L"Добавлено сборок: " + std::to_wstring(added)).c_str(),
                         L"Drag & Drop", MB_OK | MB_ICONINFORMATION);
         }
+        g_achHoldPopup = false;
+        checkAchievements(true); // попап — после всех сообщений drag&drop
         return 0;
     }
     case WM_HOTKEY:
@@ -7727,6 +7536,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == 102) srFinishSavePB(g_main); // F8: финиш + сохранить PB
         return 0;
     case WM_TIMER:
+        if (wp == TIMER_ACH_SHOW) {
+            KillTimer(g_main, TIMER_ACH_SHOW);
+            g_achShowTimer = 0;
+            g_achPopupDeferred = false;
+            checkAchievements(true);
+            return 0;
+        }
         if (wp == TIMER_ID && g_playing && g_hasProc) {
             if (WaitForSingleObject(g_proc.hProcess, 0) == WAIT_OBJECT_0) {
                 finishSession(false);
@@ -7758,14 +7574,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         LPNMHDR hdr = (LPNMHDR)lp;
         if (hdr->hwndFrom == g_tabs && hdr->code == TCN_SELCHANGE) {
             showPage(TabCtrl_GetCurSel(g_tabs));
-            return 0;
-        }
-        if (hdr->hwndFrom == g_epList && hdr->code == LVN_ITEMCHANGED) {
-            NMLISTVIEW* lv = (NMLISTVIEW*)lp;
-            if (lv->uChanged & LVIF_STATE && (lv->uNewState & LVIS_SELECTED)) {
-                g_selEp = lv->iItem;
-                refreshStatsLabels();
-            }
             return 0;
         }
         if (hdr->hwndFrom == g_profList && hdr->code == LVN_ITEMCHANGED) {
@@ -7816,7 +7624,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // чтобы убрать синее выделение #0078D7 и пунктир DrawFocusRect.
         if (hdr->code == NM_CUSTOMDRAW) {
             HWND lvSrc = hdr->hwndFrom;
-            if (lvSrc == g_profList || lvSrc == g_packList || lvSrc == g_epList || lvSrc == g_pbList) {
+            if (lvSrc == g_profList || lvSrc == g_packList || lvSrc == g_pbList) {
                 return listViewOnCustomDraw((NMLVCUSTOMDRAW*)lp);
             }
         }
@@ -7834,17 +7642,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(g_goMasterTrack, nullptr, FALSE);
             return 0;
         }
-        if (tb == g_epTrack) {
-            int pos = (int)SendMessageW(g_epTrack, TBM_GETPOS, 0, 0);
-            int code = LOWORD(wp);
-            g.epDone[g_selEp] = pos;
-            fillEpisodeRow(g_selEp);
-            refreshStatsLabels();
-            InvalidateRect(g_epTrack, nullptr, FALSE);
-            // во время перетаскивания не пишем ini на каждый пиксель — сохраняем по завершении
-            if (code != TB_THUMBTRACK) saveData();
-            if (code == TB_THUMBPOSITION || code == TB_ENDTRACK) checkAchievements(true);
-        }
         return 0;
     }
     case WM_COMMAND: {
@@ -7860,7 +7657,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             saveData(); refreshAllLists();
             updateUnityBorderlessCheckbox();
             updateUnityControlsState();
-            updateSaveButtonsState();
             return 0;
         }
         if (code == CBN_SELCHANGE && id == ID_SCALE_FILTER) {
@@ -7926,6 +7722,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 UnregisterHotKey(hwnd, 102);
                 srFinish();
             }
+            if (g.developerMode) achMarkEvent(EV_DEV);
             return 0;
         }
         if (code == BN_CLICKED && id == ID_SET_SNOW) {
@@ -7941,6 +7738,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_snowLastTick = 0;
             }
             if (g_btnSnowSettings) EnableWindow(g_btnSnowSettings, g_newYearSnow);
+            if (g_newYearSnow) achMarkEvent(EV_SNOW);
             if (g_main) InvalidateRect(g_main, nullptr, FALSE);
             return 0;
         }
@@ -7981,11 +7779,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.darkTheme = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
             saveData();
             applyTheme(g.darkTheme);
-            return 0;
-        }
-        if (code == CBN_SELCHANGE && id == ID_SLOT_COMBO) {
-            g.saveSlot = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0) + 1;
-            saveData();
+            achMarkEvent(EV_THEME);
             return 0;
         }
         if (code == BN_CLICKED && id == ID_OPT_SPEEDRUN) {
@@ -8113,6 +7907,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               L"\r\n\r\nЗапускает сборку «" + pr->name + L"»:\r\n" + exe +
                               L"\r\n\r\nРабочая папка: " + workDir + extra).c_str(),
                         L"Готово", MB_OK | MB_ICONINFORMATION);
+            achMarkEvent(EV_SHORTCUT); // попап — после закрытия MessageBox
             return 0;
         }
         case ID_OPEN_FOLDER:
@@ -8127,11 +7922,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Profile* pr = activeProfile();
             if (!pr) { MessageBoxW(hwnd, L"Нет активной сборки.", L"Проверка", MB_OK | MB_ICONWARNING); return 0; }
             showFileCheckDialog(hwnd, *pr);
+            // «Инспектор» засчитываем тихо; попап покажем после закрытия окна KDS FileCheck
+            g_achHoldPopup = true;
+            achMarkEvent(EV_INSPECTOR);
+            g_achHoldPopup = false;
             return 0;
         }
         case ID_PROF_ADD: {
             wstring d = browseFolder(hwnd, L"Папка сборки/мода «Как достать соседа»");
-            if (!d.empty() && addProfileFromDir(d)) { refreshAllLists(); checkAchievements(true); }
+            if (!d.empty() && addProfileFromDir(d)) refreshAllLists();
             return 0;
         }
         case ID_PROF_FIND: {
@@ -8146,9 +7945,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (MessageBoxW(g_main, msg.c_str(), L"Поиск игр", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
                 int added = 0;
                 for (auto& d : found) if (addProfileFromDir(d)) added++;
+                g_achHoldPopup = true;
                 refreshAllLists();
-                checkAchievements(true);
+                g_achHoldPopup = false;
                 MessageBoxW(g_main, (L"Добавлено сборок: " + std::to_wstring(added)).c_str(), L"Поиск игр", MB_OK | MB_ICONINFORMATION);
+                checkAchievements(true); // попап — после закрытия MessageBox
             }
             return 0;
         }
@@ -8193,10 +7994,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_PACK_INSTALL: {
             int i = ListView_GetNextItem(g_packList, -1, LVNI_SELECTED);
             if (i >= 0 && installPack(i)) {
-                fillPackList(); refreshStatsLabels(); checkAchievements(true);
+                fillPackList();
                 MessageBoxW(hwnd, L".bnd-мод установлен на активную сборку.\r\n"
                                   L"Оригиналы лежат в backups\\ рядом с лаунчером — кнопка «Откатить оригиналы» вернёт их.",
                             L"Готово", MB_OK | MB_ICONINFORMATION);
+                achMarkEvent(EV_MODDER); // попап — после закрытия MessageBox
             }
             return 0;
         }
@@ -8221,13 +8023,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case ID_EPMINUS: setEpisodeDone(g.epDone[g_selEp] - 1); return 0;
-        case ID_EPPLUS: setEpisodeDone(g.epDone[g_selEp] + 1); return 0;
-        case ID_EP100: setEpisodeDone(curEpisodes()[g_selEp].tricks); return 0;
-        case ID_CNT_MINUS:
-            g.caught = (std::max)(0, g.caught - 1); saveData(); refreshStatsLabels(); return 0;
-        case ID_CNT_PLUS:
-            g.caught++; saveData(); refreshStatsLabels(); checkAchievements(true); return 0;
         case ID_MUT_APPLY:
         case ID_MUT_ROLLBACK: {
             Profile* pr = activeProfile();
@@ -8268,9 +8063,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             wstring report;
-            if (applyMutators(*pr, wf, nf, angryF, report))
+            if (applyMutators(*pr, wf, nf, angryF, report)) {
                 MessageBoxW(hwnd, report.c_str(), L"Мутаторы применены", MB_OK | MB_ICONINFORMATION);
-            else
+                achMarkEvent(EV_MUTATOR); // попап — после закрытия MessageBox
+            } else
                 MessageBoxW(hwnd, report.c_str(), L"Мутаторы", MB_OK | MB_ICONWARNING);
             return 0;
         }
@@ -8352,9 +8148,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             SetFileAttributesW(outPath, FILE_ATTRIBUTE_NORMAL);
-            if (writeAllBytes(outPath, packed))
+            if (writeAllBytes(outPath, packed)) {
                 MessageBoxW(hwnd, (L"Запаковано файлов: " + std::to_wstring(entries.size()) + L"\r\nВ: " + wstring(outPath)).c_str(),
                             L"Запаковать .bnd", MB_OK | MB_ICONINFORMATION);
+                achMarkEvent(EV_MODDER); // попап — после закрытия MessageBox
+            }
             else
                 MessageBoxW(hwnd, L"Не удалось записать .bnd файл.", L"Запаковать .bnd", MB_OK | MB_ICONERROR);
             return 0;
@@ -8454,40 +8252,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_srChallengeProfileDir = pr.dir;
                     saveData();
                 }
+                g_achHoldPopup = true;
                 g.activeProfile = pi;
-                g_selEp = ei;
                 saveData();
                 refreshAllLists();
+                g_achHoldPopup = false;
                 togglePlay();
+                // g_playing уже true (если запуск удался) — события уйдут в очередь до конца сессии
+                if (mutChallenge) achMarkEvent(EV_MUTATOR);
+                achMarkEvent(EV_CHALLENGE);
             }
-            return 0;
-        }
-        case ID_SLOT_SAVE: {
-            Profile* pr = activeProfile();
-            if (!pr) return 0;
-            if (isUnityProfile(*pr)) { MessageBoxW(hwnd, L"Unity-ремастер: слоты XOR-сейвов неприменимы.", L"Сейвы", MB_OK | MB_ICONINFORMATION); return 0; }
-            if (saveToSlot(*pr, g.saveSlot)) {
-                if (g_saveInfo) SetWindowTextW(g_saveInfo, (L"Слот " + std::to_wstring(g.saveSlot) + L" сохранён.").c_str());
-            } else if (g_saveInfo) SetWindowTextW(g_saveInfo, L"Слот не сохранён: userdata.ngh не найден.");
-            return 0;
-        }
-        case ID_SLOT_LOAD: {
-            Profile* pr = activeProfile();
-            if (!pr) return 0;
-            if (isUnityProfile(*pr)) { MessageBoxW(hwnd, L"Unity-ремастер: слоты XOR-сейвов неприменимы.", L"Сейвы", MB_OK | MB_ICONINFORMATION); return 0; }
-            if (MessageBoxW(hwnd, (L"Загрузить слот " + std::to_wstring(g.saveSlot) + L" в активную сборку?\r\nТекущий сейв сохранится в снимки (backups\\saves\\…).").c_str(),
-                            L"Сейвы", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
-            if (loadFromSlot(*pr, g.saveSlot)) {
-                if (g_saveInfo) SetWindowTextW(g_saveInfo, (L"Слот " + std::to_wstring(g.saveSlot) + L" загружен.").c_str());
-            } else if (g_saveInfo) SetWindowTextW(g_saveInfo, (L"Слот " + std::to_wstring(g.saveSlot) + L" пуст.").c_str());
-            return 0;
-        }
-        case ID_SNAP_FOLDER: {
-            Profile* pr = activeProfile();
-            if (!pr) return 0;
-            wstring dir = savesBaseDir(*pr) + L"\\snapshots";
-            ensureDir(dir);
-            ShellExecuteW(hwnd, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOW);
             return 0;
         }
         case ID_GO_OPENLOG: {
@@ -8496,7 +8270,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wstring best;
             FILETIME bestTime{};
             bool have = false;
-            wstring dirs[2] = {parentDir(savePathFor(*pr)), parentDir(activeExeFull())};
+            wstring saveDir;
+            {
+                wstring folder, pathAttr;
+                if (getAppData(*pr, folder, pathAttr)) saveDir = documentsDir() + L"\\JoWooD\\" + folder;
+                else {
+                    wstring f2 = resolveSaveFolder(*pr);
+                    if (!f2.empty()) saveDir = documentsDir() + L"\\JoWooD\\" + f2;
+                }
+            }
+            wstring dirs[2] = {saveDir, parentDir(activeExeFull())};
             for (auto& dir : dirs) {
                 WIN32_FIND_DATAW fd{};
                 HANDLE hf = FindFirstFileW((dir + L"\\GameLogicLog*.xml").c_str(), &fd);
@@ -8525,8 +8308,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case ID_GO_KILL: {
             if (g_hasProc && g_playing) {
+                g_achHoldPopup = true;
                 finishSession(true);
+                g_achHoldPopup = false;
                 MessageBoxW(hwnd, L"Игра остановлена.", L"game.exe", MB_OK | MB_ICONINFORMATION);
+                checkAchievements(true); // пачка достижений — после сообщения о завершении сессии
                 return 0;
             }
             Profile* pr = activeProfile();
@@ -8566,71 +8352,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 wstring src = pk.folder + L"\\" + f;
                 if (fileExists(src)) total += extractZipAllTo(src, dest + L"\\" + wstring(f).substr(0, wstring(f).size() - 4));
             }
-            if (total > 0)
+            if (total > 0) {
                 MessageBoxW(hwnd, (L"Распаковано файлов: " + std::to_wstring(total) + L"\r\nВ: " + dest).c_str(),
                             L"Распаковать .bnd", MB_OK | MB_ICONINFORMATION);
-            else
+                achMarkEvent(EV_MODDER); // попап — после закрытия MessageBox
+            } else
                 MessageBoxW(hwnd, L"В папке мода не найдены .bnd (gamedata/gfxdata/sfxdata).", L"Распаковать .bnd", MB_OK | MB_ICONWARNING);
-            return 0;
-        }
-        case ID_SAVE_LEVELS: {
-            Profile* pr = activeProfile();
-            if (!pr) return 0;
-            if (isUnityProfile(*pr)) {
-                MessageBoxW(hwnd, L"Unity-ремастер: .bnd-архивов с leveldata.xml нет.", L"Уровни из .bnd", MB_OK | MB_ICONINFORMATION);
-                return 0;
-            }
-            wstring bnd = profileDataDir(*pr) + L"\\gamedata.bnd";
-            std::string bytes;
-            if (!readAllBytes(bnd, bytes)) {
-                MessageBoxW(hwnd, (L"gamedata.bnd не найден:\r\n" + bnd).c_str(), L"Уровни из .bnd", MB_OK | MB_ICONWARNING);
-                return 0;
-            }
-            std::vector<ZipEntryInfo> entries;
-            if (!parseZipEntries(bytes, entries)) {
-                MessageBoxW(hwnd, L"gamedata.bnd не читается как ZIP-архив.", L"Уровни из .bnd", MB_OK | MB_ICONWARNING);
-                return 0;
-            }
-            wstring doc;
-            bool foundEntry = false;
-            for (auto& e : entries) {
-                wstring wname(e.name.begin(), e.name.end());
-                if (lower(baseName(wname)) == L"leveldata.xml") {
-                    std::string data;
-                    if (extractZipEntryData(bytes, e, data)) { doc = decodeXmlBytes(data); foundEntry = true; }
-                    break;
-                }
-            }
-            if (!foundEntry) {
-                MessageBoxW(hwnd, L"leveldata.xml внутри gamedata.bnd не найден.", L"Уровни из .bnd", MB_OK | MB_ICONWARNING);
-                return 0;
-            }
-            // вырезаем XML-комментарии: в модах там встречается мусорный leveldata
-            while (true) {
-                size_t cs = doc.find(L"<!--");
-                if (cs == wstring::npos) break;
-                size_t ce = doc.find(L"-->", cs);
-                if (ce == wstring::npos) break;
-                doc.erase(cs, ce + 3 - cs);
-            }
-            std::vector<wstring> names;
-            size_t pos = 0;
-            while ((pos = doc.find(L"<level", pos)) != wstring::npos) {
-                wchar_t after = (pos + 6 < doc.size()) ? doc[pos + 6] : L' ';
-                if (after != L' ' && after != L'\t' && after != L'>' && after != L'/') { pos += 6; continue; }
-                size_t e2 = doc.find(L'>', pos);
-                if (e2 == wstring::npos) break;
-                names.push_back(getAttrInSeg(doc.substr(pos, e2 - pos + 1), L"name"));
-                pos = e2 + 1;
-            }
-            wstring text = L"Уровни активной сборки из gamedata.bnd (leveldata.xml), всего: " + std::to_wstring(names.size()) + L"\r\n\r\n";
-            for (size_t k = 0; k < names.size() && k < 40; k++)
-                text += std::to_wstring(k + 1) + L". " + names[k] + L"\r\n";
-            if (names.size() > 40) text += L"…\r\n";
-            MessageBoxW(hwnd, text.c_str(), L"Уровни из .bnd", MB_OK | MB_ICONINFORMATION);
-            // дополнительно: превью loading.tga, если найдены экраны загрузки
-            auto tgas = findLoadingTgas(*pr);
-            if (!tgas.empty()) showTgaPreview(hwnd, *pr);
             return 0;
         }
         case ID_GO_APPLY: applyGameOptionsUi(); return 0;
@@ -8668,9 +8395,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wstring bak = gx + L".kdsbak";
             if (!fileExists(bak)) CopyFileW(gx.c_str(), bak.c_str(), FALSE);
             doc = setAttrW(doc, L"appdata", L"folder", uniq);
-            if (writeAllBytes(gx, toUtf8(doc)))
+            if (writeAllBytes(gx, toUtf8(doc))) {
                 MessageBoxW(hwnd, (L"Готово. Папка сейвов сборки теперь:\r\n" + uniq).c_str(), L"Сейвы", MB_OK | MB_ICONINFORMATION);
-            else
+                achMarkEvent(EV_ISOLATED); // попап — после закрытия MessageBox
+            } else
                 MessageBoxW(hwnd, L"Не удалось записать game.xml.", L"Сейвы", MB_OK | MB_ICONERROR);
             return 0;
         }
@@ -8687,63 +8415,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShellExecuteW(hwnd, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOW);
             return 0;
         }
-        case ID_SAVE_READ: {
-            Profile* pr = activeProfile();
-            if (!pr) return 0;
-            if (isUnityProfile(*pr)) {
-                if (g_saveInfo) SetWindowTextW(g_saveInfo, L"Unity-ремастер: сейвы в %APPDATA%\\Neighbours back From Hell, парсер userdata.ngh не применим.");
-                return 0;
-            }
-            std::vector<SaveLevel> levels;
-            wstring used, err;
-            if (parseUserData(*pr, levels, used, err)) {
-                int done = 0;
-                for (auto& lv : levels) if (lv.quota > 0 && lv.score >= lv.quota) done++;
-                g_saveParsed = true;
-                g_saveLevelsTotal = (int)levels.size();
-                g_saveLevelsDone = done;
-                wstring info = L"Сейв: " + used + L"\r\nУровней: " + std::to_wstring(levels.size()) +
-                               L" · на 100% (score≥quota): " + std::to_wstring(done);
-                if (g_saveInfo) SetWindowTextW(g_saveInfo, info.c_str());
-                checkAchievements(true);
-            } else {
-                g_saveParsed = false; g_saveLevelsTotal = 0; g_saveLevelsDone = 0;
-                if (g_saveInfo) SetWindowTextW(g_saveInfo, err.c_str());
-            }
-            return 0;
-        }
-        case ID_SAVE_UNLOCK: {
-            Profile* pr = activeProfile();
-            if (!pr) return 0;
-            if (isUnityProfile(*pr)) {
-                MessageBoxW(hwnd, L"Это Unity-ремастер: разблокировка эпизодов через userdata.ngh не применима.",
-                            L"Сейв", MB_OK | MB_ICONINFORMATION);
-                return 0;
-            }
-            if (MessageBoxW(hwnd, L"Разблокировать все эпизоды в сейве активной сборки?\r\n\r\n"
-                                  L"Оригинал сохранится рядом как userdata.ngh.bak.", L"Сейв", MB_YESNO | MB_ICONQUESTION) != IDYES)
-                return 0;
-            wstring used, err;
-            if (unlockAllInSave(*pr, used, err)) {
-                std::vector<SaveLevel> levels;
-                parseUserData(*pr, levels, used, err);
-                g_saveParsed = true;
-                g_saveLevelsTotal = (int)levels.size();
-                if (g_saveInfo)
-                    SetWindowTextW(g_saveInfo, (L"Все эпизоды разблокированы в сейве: " + used +
-                                                L" (оригинал — userdata.ngh.bak)").c_str());
-                checkAchievements(true);
-            } else {
-                MessageBoxW(hwnd, err.c_str(), L"Сейв", MB_OK | MB_ICONWARNING);
-            }
-            return 0;
-        }
         case ID_SET_EXPORT: exportJson(); return 0;
         case ID_SET_RESET: resetStats(); return 0;
         }
         return 0;
     }
     case WM_CLOSE:
+        g_appClosing = true; // при закрытии лаунчера окно достижений не показываем — PendingAch останется в ini
         if (g_playing) finishSession(true);
         DestroyWindow(hwnd);
         return 0;
@@ -8895,62 +8573,6 @@ static int runSelfTest() {
     return g_selftestFailures;
 }
 
-// ----------------------------- тестовый режим TgaPreview (read-only, --tga-test <dir>) -----------------------------
-static void runTgaTest(const wchar_t* arg) {
-    wstring dir = arg ? arg : L"";
-    while (!dir.empty() && (dir[0] == L' ' || dir[0] == L'"')) dir.erase(0, 1);
-    while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'"')) dir.pop_back();
-    if (dir.empty()) { wprintf(L"usage: KDSFanLauncher.exe --tga-test <gameDir|dataDir>\n"); return; }
-    wstring root = dir;
-    if (!isDir(dir + L"\\data") && (fileExists(dir + L"\\gfxdata.bnd") || fileExists(dir + L"\\gamedata.bnd")))
-        root = parentDir(dir); // передали папку data
-    g.darkTheme = true;
-    HDC dc = GetDC(nullptr);
-    UINT sysDpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
-    if (dc) ReleaseDC(nullptr, dc);
-    g_dpiScale = sysDpi > 0 ? (float)sysDpi / 96.0f : 1.0f;
-    g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    g_fontBold = CreateFontW(-SC(16), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_brushLight = CreateSolidBrush(COL_LIGHT_PANEL);
-    g_brushDark = CreateSolidBrush(COL_DARK_PANEL);
-    g_brushDarkEdit = CreateSolidBrush(COL_DARK_EDIT);
-    g_brushCardDark = CreateSolidBrush(COL_DARK_CARD);
-    g_brushCardLight = CreateSolidBrush(COL_LIGHT_CARD);
-    g_panelBrush = g_brushDark;
-    wchar_t tmpBuf[MAX_PATH]{};
-    DWORD tmpLen = GetTempPathW(MAX_PATH, tmpBuf);
-    g_tgaLogPath = wstring(tmpBuf, tmpLen) + L"kds-tga-test.log";
-    DeleteFileW(g_tgaLogPath.c_str());
-    Profile p{ L"TGA TEST", root, L"", RES_AUTO, 1 };
-    std::vector<TgaSource> pre = findLoadingTgas(p);
-    if (pre.empty()) {
-        if (!g_tgaLogPath.empty()) {
-            wstring log = L"TGA sources: 0\n(no valid loading*.tga / load*.tga / menu*.tga / intro*.tga / boot*.tga)\n";
-            writeUtf8File(g_tgaLogPath, log);
-        }
-        wprintf(L"TGA: no valid loading screens. Log: %s\n", g_tgaLogPath.c_str());
-        return;
-    }
-    showTgaPreview(nullptr, p);
-    if (!g_tgaDlg) {
-        wprintf(L"TGA: window not created. Log: %s\n", g_tgaLogPath.c_str());
-        return;
-    }
-    RECT rc{};
-    GetWindowRect(g_tgaDlg, &rc);
-    SetWindowPos(g_tgaDlg, nullptr, 80, 80, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_SHOWWINDOW);
-    for (;;) {
-        if (!g_tgaDlg) break;
-        MSG msg{};
-        int r = GetMessageW(&msg, nullptr, 0, 0);
-        if (r <= 0) break;
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-}
-
 // ----------------------------- точка входа -----------------------------
 // Профилирование старта: собираемся всегда, печатаем только с флагом --bench-startup
 static double g_benchT0;
@@ -8988,10 +8610,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     if (wcsstr(lpCmdLine, L"--selftest")) {
         int f = runSelfTest();
         return f == 0 ? 0 : 2;
-    }
-    if (wcsstr(lpCmdLine, L"--tga-test")) {
-        runTgaTest(wcsstr(lpCmdLine, L"--tga-test") + 10);
-        return 0;
     }
     UINT dpi = 96;
     {
@@ -9125,18 +8743,17 @@ benchMark(L"CreateWindowExW main window");
     SetWindowSubclass(g_tabs, TabSubclassProc, 0x7AB1, 0);
     TCITEMW ti{};
     ti.mask = TCIF_TEXT;
-    for (int i = 0; i < 5; i++) { ti.pszText = (LPWSTR)TAB_NAMES[i]; TabCtrl_InsertItem(g_tabs, i, &ti); }
+    for (int i = 0; i < 4; i++) { ti.pszText = (LPWSTR)TAB_NAMES[i]; TabCtrl_InsertItem(g_tabs, i, &ti); }
 
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 4; i++) {
         g_panels[i] = CreateWindowExW(0, PANEL_CLASS, L"", WS_CHILD | WS_TABSTOP,
                                        SC(8), SC(136), SC(856), SC(486), hwnd, nullptr, hInst, nullptr);
         SetWindowSubclass(g_panels[i], PanelSubclassProc, 1, 0);
     }
     createGamePage(g_panels[0]);
     createModsPage(g_panels[1]);
-    createStatsPage(g_panels[2]);
-    createAchPage(g_panels[3]);
-    createSettingsPage(g_panels[4]);
+    createAchPage(g_panels[2]);
+    createSettingsPage(g_panels[3]);
     updateUnityControlsState(); // ползунки/чекбоксы должны быть неактивны, если стартовая сборка — Unity
 benchMark(L"create* pages (all tabs)");
 
@@ -9195,11 +8812,7 @@ benchMark(L"overlay create + hotkeys");
     offerPendingRollback(); // мутатор челленджа, оставшийся от прошлого забега
     refreshAllLists();
     benchMark(L"refreshAllLists (after show)");
-    fillEpisodeList();
-    benchMark(L"fillEpisodeList (after show)");
-    refreshStatsLabels();
-    benchMark(L"refreshStatsLabels (after show)");
-    checkAchievements(false);
+    checkAchievements(false); // тихая проверка после ShowWindow (до показа окна ini не пишем)
     benchMark(L"checkAchievements (after show)");
 
     // saveData + проверка обновлений + Discord IPC — через 1.5 с после показа
@@ -9208,8 +8821,8 @@ benchMark(L"overlay create + hotkeys");
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        // F2..F6 — переключение вкладок с клавиатуры
-        if (msg.message == WM_KEYDOWN && msg.wParam >= VK_F2 && msg.wParam <= VK_F6) {
+        // F2..F5 — переключение вкладок с клавиатуры (пока открыто окно достижений — не переключаем)
+        if (!g_achDlg && msg.message == WM_KEYDOWN && msg.wParam >= VK_F2 && msg.wParam <= VK_F5) {
             int idx = (int)msg.wParam - VK_F2;
             showPage(idx);
             if (g_tabs) {
@@ -9225,7 +8838,7 @@ benchMark(L"overlay create + hotkeys");
             NMHDR* nm = (NMHDR*)msg.lParam;
             if (nm->code == TCN_SELCHANGE) {
                 int idx = TabCtrl_GetCurSel((HWND)nm->hwndFrom);
-                if (idx >= 0 && idx < 5) {
+                if (idx >= 0 && idx < 4) {
                     showPage(idx);
                     InvalidateRect((HWND)nm->hwndFrom, nullptr, TRUE);
                     UpdateWindow((HWND)nm->hwndFrom);
@@ -9234,7 +8847,7 @@ benchMark(L"overlay create + hotkeys");
         }
         if (msg.message == WM_COMMAND && LOWORD(msg.wParam) == ID_TAB && HIWORD(msg.wParam) == BN_CLICKED) {
             int idx = TabCtrl_GetCurSel(g_tabs);
-            if (idx >= 0 && idx < 5) {
+            if (idx >= 0 && idx < 4) {
                 showPage(idx);
                 InvalidateRect(g_tabs, nullptr, TRUE);
                 UpdateWindow(g_tabs);
@@ -9247,6 +8860,9 @@ benchMark(L"overlay create + hotkeys");
             if (g.autoUpdateCheck) startUpdateCheck(false); // тихая проверка обновлений
             discordRequestUpdate();
             if (!g_discordThread.joinable()) g_discordThread = std::thread(discordWorker);
+            // отложенный показ очереди PendingAch (с прошлого запуска/стартовых) — после показа окна
+            g_achShowReady = true;
+            checkAchievements(true);
             benchMark(L"timer 1.5s: saveData+update+discord");
             continue;
         }
