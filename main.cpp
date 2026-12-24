@@ -8671,7 +8671,7 @@ static bool catSelectItem(int idx) {
     if (idx < 0 || idx >= (int)g_catData.items.size()) { g_catSel = -1; return false; }
     g_catSel = idx;
     auto& it = g_catData.items[idx];
-    bool direct = (it.mode == L"direct" && !it.url.empty());
+    bool direct = ((it.mode == L"direct" || it.mode == L"yandex") && !it.url.empty());
     if (g_catBtnDownload) {
         SetWindowTextW(g_catBtnDownload, direct ? L"Скачать и установить" : L"Открыть страницу");
         EnableWindow(g_catBtnDownload, !g_catDownloading);
@@ -8691,6 +8691,8 @@ static void catalogLoadCache() {
 static void catalogFetchWorker() {
     wstring err;
     wstring url = L"https://raw.githubusercontent.com/Andry33228/kds-fan-launcher/main/catalog.json";
+    wchar_t envUrl[2048] = {};
+    if (GetEnvironmentVariableW(L"KDS_CATALOG_URL", envUrl, 2048) > 0 && envUrl[0]) url = envUrl;
     wstring body;
     bool ok = httpGetUtf8(url, body, err);
     if (ok) {
@@ -8716,9 +8718,20 @@ static void catalogOnThemeChanged() {
         InvalidateRect(g_catDlg, nullptr, TRUE);
     }
 }
+static void catRevealInExplorer(const std::wstring& path) {
+    if (path.empty()) return;
+    std::wstring params = L"/select,\"" + path + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+}
+static std::wstring catTempDownloadPath(const std::wstring& id) {
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    return std::wstring(tmp) + L"kds_catalog_" + id + L".bin";
+}
 static void catStartInstall(const CatalogItem& it) {
     if (g_catDownloading) return;
-    if (!(it.mode == L"direct" && !it.url.empty())) {
+    bool downloadable = ((it.mode == L"direct" || it.mode == L"yandex") && !it.url.empty());
+    if (!downloadable) {
         std::wstring target = !it.url.empty() ? it.url : it.sourceUrl;
         if (!target.empty()) ShellExecuteW(g_catDlg, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if (g_catStatus) SetWindowTextW(g_catStatus, L"Открыта страница. Перетащите скачанный архив в окно лаунчера.");
@@ -8726,81 +8739,129 @@ static void catStartInstall(const CatalogItem& it) {
     }
     g_catCancel.store(false);
     catSetDownloading(true);
-    if (g_catStatus) SetWindowTextW(g_catStatus, L"Загрузка…");
+    if (g_catProgress) SendMessageW(g_catProgress, PBM_SETPOS, 0, 0);
+    if (g_catStatus) SetWindowTextW(g_catStatus, it.mode == L"yandex" ? L"Получение ссылки Яндекс.Диска…" : L"Загрузка…");
     std::wstring destDir = catInstallDir();
     CatalogItem item = it;
     HWND dlg = g_catDlg;
     std::thread([item, destDir, dlg]() {
-        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-        std::wstring ext;
-        {
-            size_t dot = item.url.find_last_of(L'.');
-            if (dot != std::wstring::npos) ext = item.url.substr(dot);
-            size_t q = ext.find_first_of(L"?#");
-            if (q != std::wstring::npos) ext = ext.substr(0, q);
+        auto postMsg = [&](UINT code, const std::wstring& m) {
+            if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, code, (LPARAM)new std::wstring(m));
+        };
+        std::wstring downloadUrl = item.url;
+        if (item.mode == L"yandex") {
+            std::wstring href, yerr;
+            if (!CatalogResolveYandexUrl(item.url, href, yerr)) {
+                postMsg(0, L"Не удалось получить ссылку Яндекс.Диска.\r\n" + yerr +
+                           L"\r\n\r\nМожно открыть исходную ссылку в браузере кнопкой «Открыть страницу».");
+                return;
+            }
+            downloadUrl = href;
+            if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP + 221, 0, (LPARAM)new std::wstring(L"Загрузка с Яндекс.Диска…"));
         }
-        std::wstring dlPath = std::wstring(tmp) + L"kds_catalog_" + item.id + ext;
+        std::wstring dlPath = catTempDownloadPath(item.id);
         DeleteFileW(dlPath.c_str());
         std::wstring err;
-        bool ok = CatalogDownload(item.url, dlPath, g_catCancel, [dlg](const DownloadProgress& p) {
+        bool ok = CatalogDownload(downloadUrl, dlPath, g_catCancel, [dlg](const DownloadProgress& p) {
             if (!dlg || !IsWindow(dlg)) return;
             int pct = (p.total > 0) ? (int)((p.downloaded * 100) / p.total) : 0;
             PostMessageW(dlg, WM_APP + 220, (WPARAM)pct, 0);
             wchar_t sb[256];
             swprintf_s(sb, L"%.1f / %.1f МБ, %.1f МБ/с", p.downloaded / 1048576.0, p.total > 0 ? p.total / 1048576.0 : 0.0, p.speedBps / 1048576.0);
-            std::wstring* s = new std::wstring(sb);
-            PostMessageW(dlg, WM_APP + 221, 0, (LPARAM)s);
+            PostMessageW(dlg, WM_APP + 221, 0, (LPARAM)new std::wstring(sb));
         }, err);
         if (!ok) {
-            if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 0, 0);
+            if (g_catCancel.load()) postMsg(0, L"Загрузка отменена.");
+            else postMsg(0, L"Не удалось скачать файл.\r\n" + err);
             return;
         }
         if (!item.sha256.empty()) {
-            bool v = CatalogVerifySha256(dlPath, item.sha256, err);
-            if (!v) { DeleteFileW(dlPath.c_str()); if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 0, 0); return; }
-        }
-        ensureDir(destDir);
-        UnpackResult ur = UNPACK_OK;
-        std::wstring lowerUrl = item.url; std::transform(lowerUrl.begin(), lowerUrl.end(), lowerUrl.begin(), ::towlower);
-        if (lowerUrl.size() >= 4 && lowerUrl.substr(lowerUrl.size() - 4) == L".zip") ur = CatalogUnpackZip(dlPath, destDir, err);
-        else ur = CatalogUnpackTar(dlPath, destDir, err);
-        if (ur != UNPACK_OK) { if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 0, 0); return; }
-        if (item.type == L"full") {
-            std::wstring exe = CatalogFindGameExe(destDir);
-            if (!exe.empty()) {
-                std::wstring root = parentDir(exe);
-                bool dup = false;
-                for (auto& p : g.profiles) if (lower(p.dir) == lower(root)) { dup = true; break; }
-                if (!dup) {
-                    Profile np; np.name = item.name; np.dir = root; np.exeRel = baseName(exe); np.part = item.part;
-                    g.profiles.push_back(np);
-                    g.activeProfile = (int)g.profiles.size() - 1;
-                }
+            if (!CatalogVerifySha256(dlPath, item.sha256, err)) {
+                DeleteFileW(dlPath.c_str());
+                postMsg(0, L"Проверка SHA-256 не пройдена. Файл удалён.\r\n" + err);
+                return;
             }
         }
+        if (g_catCancel.load()) { DeleteFileW(dlPath.c_str()); postMsg(0, L"Загрузка отменена."); return; }
+        ArchiveKind ak = CatalogDetectArchive(dlPath);
+        if (ak == ARCHIVE_UNKNOWN) {
+            DeleteFileW(dlPath.c_str());
+            postMsg(0, L"Скачанный файл не является архивом (не ZIP/7z/RAR). Возможно, ссылка устарела или вернула HTML-страницу. Файл удалён — проверьте ссылку.");
+            return;
+        }
+        if (item.type == L"bnd") {
+            std::wstring bdir = g_appDir + L"\\backups\\catalog\\" + item.id;
+            ensureDir(bdir);
+            std::wstring bpath = bdir + L"\\" + item.id + (ak == ARCHIVE_ZIP ? L".zip" : (ak == ARCHIVE_7Z ? L".7z" : L".rar"));
+            CopyFileW(dlPath.c_str(), bpath.c_str(), FALSE);
+            DeleteFileW(dlPath.c_str());
+            postMsg(2, bdir);
+            return;
+        }
+        bool isFull = (item.type == L"full");
+        ensureDir(destDir);
+        UnpackResult ur = (ak == ARCHIVE_ZIP) ? CatalogUnpackZip(dlPath, destDir, err)
+                                              : CatalogUnpackTar(dlPath, destDir, err);
+        if (ur == UNPACK_TAR_MISSING || ur == UNPACK_TAR_FAILED) {
+            if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 3, (LPARAM)new std::wstring(dlPath));
+            return;
+        }
+        if (ur != UNPACK_OK) {
+            DeleteFileW(dlPath.c_str());
+            postMsg(0, L"Не удалось распаковать архив.\r\n" + err);
+            return;
+        }
+        if (isFull) {
+            std::wstring exe = CatalogFindGameExe(destDir);
+            if (exe.empty()) {
+                DeleteFileW(dlPath.c_str());
+                postMsg(0, L"Архив распакован в «" + destDir + L"», но в нём не найден game.exe / bin\\game.exe.");
+                return;
+            }
+            std::wstring exeDir = parentDir(exe);
+            std::wstring root, exeRel;
+            if (lower(baseName(exeDir)) == L"bin") { root = parentDir(exeDir); exeRel = L"bin\\" + baseName(exe); }
+            else { root = exeDir; exeRel = baseName(exe); }
+            bool dup = false;
+            for (auto& p : g.profiles) if (lower(p.dir) == lower(root)) { dup = true; break; }
+            if (!dup) {
+                Profile np; np.name = item.name; np.dir = root; np.exeRel = exeRel; np.part = item.part;
+                g.profiles.push_back(np);
+                g.activeProfile = (int)g.profiles.size() - 1;
+            }
+            DeleteFileW(dlPath.c_str());
+            postMsg(1, dup ? L"Сборка уже была в профилях — файлы обновлены." : L"Готово! Сборка установлена и добавлена в профили.");
+            return;
+        }
         DeleteFileW(dlPath.c_str());
-        if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 1, 0);
+        postMsg(1, L"Готово! Архив распакован в «" + destDir + L"».");
     }).detach();
 }
 
 static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        g_catList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
+        g_catList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
             SC(10), SC(70), SC(720), SC(250), hwnd, (HMENU)2001, GetModuleHandleW(nullptr), nullptr);
         ListView_SetExtendedListViewStyle(g_catList, LVS_EX_FULLROWSELECT);
+        SendMessageW(g_catList, WM_SETFONT, (WPARAM)g_font, TRUE);
+        if (HWND hdr = ListView_GetHeader(g_catList)) SendMessageW(hdr, WM_SETFONT, (WPARAM)g_font, TRUE);
         LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH;
         const wchar_t* names[] = { L"Название", L"Часть", L"Тип", L"Автор", L"Размер", L"Способ" };
         int widths[] = { 220, 60, 70, 140, 80, 100 };
         for (int i = 0; i < 6; i++) { col.pszText = (LPWSTR)names[i]; col.cx = SC(widths[i]); ListView_InsertColumn(g_catList, i, &col); }
         g_catSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE, SC(10), SC(10), SC(260), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(g_catSearch, WM_SETFONT, (WPARAM)g_font, TRUE);
         g_catFilter = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_OWNERDRAWVARIABLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL, SC(280), SC(10), SC(140), SC(120), hwnd, (HMENU)2003, GetModuleHandleW(nullptr), nullptr);
         const wchar_t* filters[] = { L"Все", L"КДС 1", L"КДС 2", L".bnd" };
         for (auto f : filters) SendMessageW(g_catFilter, CB_ADDSTRING, 0, (LPARAM)f);
         SendMessageW(g_catFilter, CB_SETCURSEL, 0, 0);
+        SendMessageW(g_catFilter, WM_SETFONT, (WPARAM)g_font, TRUE);
         g_catBtnRefresh = mkButton(hwnd, L"Обновить", SC(430), SC(10), SC(100), SC(26), 2004);
         g_catDesc = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL, SC(10), SC(330), SC(720), SC(80), hwnd, (HMENU)2005, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(g_catDesc, WM_SETFONT, (WPARAM)g_font, TRUE);
         g_catInstallDir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"Mods\\", WS_CHILD | WS_VISIBLE, SC(10), SC(420), SC(570), SC(26), hwnd, (HMENU)2006, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(g_catInstallDir, WM_SETFONT, (WPARAM)g_font, TRUE);
         g_catBtnBrowse = mkButton(hwnd, L"Изменить…", SC(590), SC(420), SC(140), SC(26), 2007);
         g_catProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, SC(10), SC(455), SC(720), SC(18), hwnd, (HMENU)2008, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_catProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
@@ -8828,15 +8889,33 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_CATALOG_DOWNLOAD_DONE: {
+        std::wstring* pstr = (std::wstring*)lp;
+        std::wstring msg = pstr ? *pstr : L"";
+        delete pstr;
+        if (wp == 3) {
+            catSetDownloading(false);
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Не удалось распаковать 7z/RAR");
+            if (!msg.empty()) catRevealInExplorer(msg);
+            MessageBoxW(hwnd, L"Не удалось распаковать архив через tar.exe.\r\n"
+                              L"Открыта папка с архивом — распакуйте его вручную (7-Zip/WinRAR) в папку установки и добавьте сборку кнопкой «Добавить…».", L"Каталог", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
         catSetDownloading(false);
+        if (wp == 2) {
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Сохранено в backups\\catalog");
+            if (MessageBoxW(hwnd, L"Файл сохранён в backups\\catalog. Открыть папку?", L"Каталог", MB_YESNO | MB_ICONINFORMATION) == IDYES && !msg.empty())
+                ShellExecuteW(hwnd, L"open", msg.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
         if (wp) {
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Установлено");
             saveData();
+            refreshAllLists();
             if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catUpdateDetails();
-            MessageBoxW(hwnd, L"Готово! Сборка установлена и добавлена в профили.", L"Каталог", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, msg.empty() ? L"Готово! Сборка установлена и добавлена в профили." : msg.c_str(), L"Каталог", MB_OK | MB_ICONINFORMATION);
         } else {
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Ошибка загрузки/установки");
-            MessageBoxW(hwnd, L"Не удалось скачать или установить. Проверьте соединение и повторите.", L"Каталог", MB_OK | MB_ICONWARNING);
+            MessageBoxW(hwnd, msg.empty() ? L"Не удалось скачать или установить. Проверьте соединение и повторите." : msg.c_str(), L"Каталог", MB_OK | MB_ICONWARNING);
         }
         return 0;
     }
@@ -8879,22 +8958,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         NMHDR* nm = (NMHDR*)lp;
         if (nm->hwndFrom == g_catList && nm->code == NM_CUSTOMDRAW) {
-            NMLVCUSTOMDRAW* lvc = (NMLVCUSTOMDRAW*)lp;
-            HDC hdc = lvc->nmcd.hdc;
-            bool dark = g.darkTheme;
-            if (lvc->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-            if (lvc->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                bool sel = (lvc->nmcd.uItemState & CDIS_SELECTED) != 0;
-                if (sel) {
-                    lvc->clrTextBk = dark ? RGB(70,50,20) : RGB(255,230,180);
-                    lvc->clrText = dark ? RGB(240,240,245) : RGB(42,33,19);
-                } else {
-                    lvc->clrTextBk = dark ? COL_DARK_CARD : COL_LIGHT_CARD;
-                    lvc->clrText = dark ? RGB(230,230,235) : RGB(42,33,19);
-                }
-                return CDRF_NEWFONT;
-            }
-            return CDRF_DODEFAULT;
+            return listViewOnCustomDraw((NMLVCUSTOMDRAW*)lp);
         }
         if (nm->hwndFrom == g_catList && nm->code == LVN_ITEMCHANGED) {
             NMLISTVIEW* nv = (NMLISTVIEW*)lp;
@@ -8929,33 +8993,8 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM: {
         LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
         if (dis->CtlID != 2003 || !dis->hDC) break;
-        HDC hdc = dis->hDC;
-        RECT rc = dis->rcItem;
-        bool sel = (dis->itemState & ODS_SELECTED) != 0;
-        bool dark = g.darkTheme;
-        HBRUSH bg = CreateSolidBrush(sel ? (dark ? RGB(70,50,20) : RGB(255,230,180)) : (dark ? COL_DARK_CARD : COL_LIGHT_CARD));
-        FillRect(hdc, &rc, bg);
-        DeleteObject(bg);
-        wchar_t text[256] = {};
-        if (dis->itemID >= 0) SendMessageW(dis->hwndItem, LB_GETTEXT, dis->itemID, (LPARAM)text);
-        else { lstrcpynW(text, L"Все", 256); }
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, sel ? (dark ? RGB(240,240,245) : RGB(42,33,19)) : (dark ? RGB(200,200,205) : RGB(96,78,52)));
-        HFONT f = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
-        HGDIOBJ oF = f ? SelectObject(hdc, f) : nullptr;
-        RECT trc = rc; trc.left += SC(8); trc.right -= SC(24);
-        DrawTextW(hdc, text, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (oF) SelectObject(hdc, oF);
-        // треугольная стрелка Polygon
-        int cx = rc.right - SC(12), cy = (rc.top + rc.bottom) / 2;
-        COLORREF ar = sel ? (dark ? RGB(240,240,245) : RGB(42,33,19)) : (dark ? RGB(150,150,155) : RGB(110,95,70));
-        POINT tri[3] = { {cx - SC(4), cy - SC(3)}, {cx + SC(4), cy - SC(3)}, {cx, cy + SC(3)} };
-        HBRUSH ab = CreateSolidBrush(ar);
-        HPEN np = (HPEN)GetStockObject(NULL_PEN);
-        HGDIOBJ ob = SelectObject(hdc, ab), op = SelectObject(hdc, np);
-        Polygon(hdc, tri, 3);
-        SelectObject(hdc, op); SelectObject(hdc, ob);
-        DeleteObject(ab);
+        if (dis->itemID == (UINT)-1 || (dis->itemState & ODS_COMBOBOXEDIT)) drawComboEdit(dis);
+        else drawComboList(dis, g_catFilter);
         return TRUE;
     }
     case WM_ERASEBKGND: {

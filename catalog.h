@@ -39,6 +39,13 @@ bool CatalogParseJson(const std::string& utf8, CatalogData& out, std::wstring& e
 // WinHTTP fetch
 bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring& err);
 
+// Яндекс.Диск: публичная ссылка -> прямой href для скачивания
+bool CatalogResolveYandexUrl(const std::wstring& publicUrl, std::wstring& outHref, std::wstring& outErr);
+
+// Определение формата архива по магическим байтам (не по расширению URL)
+enum ArchiveKind { ARCHIVE_UNKNOWN, ARCHIVE_ZIP, ARCHIVE_7Z, ARCHIVE_RAR };
+ArchiveKind CatalogDetectArchive(const std::wstring& path);
+
 // Cache
 std::wstring CatalogCachePath();
 bool CatalogLoadCache(CatalogData& out);

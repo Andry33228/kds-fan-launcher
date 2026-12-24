@@ -247,6 +247,84 @@ bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring&
     return true;
 }
 
+// ---------- Яндекс.Диск (public link -> direct href) ----------
+static std::string urlEncodeWideUtf8(const std::wstring& s) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    std::string u8((size_t)(n > 0 ? n : 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), u8.data(), n, nullptr, nullptr);
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(u8.size() * 3);
+    for (unsigned char c : u8) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~')
+            out += (char)c;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
+static bool jsonGetStringField(const std::string& j, const char* key, std::wstring& out) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = j.find(pat);
+    if (p == std::string::npos) return false;
+    size_t i = p + pat.size();
+    while (i < j.size() && (j[i] == ' ' || j[i] == '\t' || j[i] == '\n' || j[i] == '\r')) i++;
+    if (i >= j.size() || j[i] != ':') return false;
+    i++;
+    while (i < j.size() && (j[i] == ' ' || j[i] == '\t' || j[i] == '\n' || j[i] == '\r')) i++;
+    std::string val;
+    if (!parseJsonString(j, i, val)) return false;
+    out = utf8ToWide(val);
+    return true;
+}
+
+bool CatalogResolveYandexUrl(const std::wstring& publicUrl, std::wstring& outHref, std::wstring& outErr) {
+    outHref.clear();
+    outErr.clear();
+    if (publicUrl.empty()) { outErr = L"Пустая ссылка Яндекс.Диска"; return false; }
+    std::string enc = urlEncodeWideUtf8(publicUrl);
+    std::wstring apiBase = L"https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=";
+    wchar_t envBuf[2048] = {};
+    if (GetEnvironmentVariableW(L"KDS_YANDEX_API_BASE", envBuf, 2048) > 0 && envBuf[0])
+        apiBase = envBuf; // тестовый mock: префикс URL, к которому дописывается public_key
+    std::wstring url = apiBase + std::wstring(enc.begin(), enc.end());
+    std::wstring body, err;
+    if (!CatalogHttpFetch(url, body, err)) {
+        if (err == L"HTTP 404") outErr = L"Яндекс.Диск: файл не найден или ссылка недоступна (404)";
+        else if (err == L"HTTP 429") outErr = L"Яндекс.Диск: превышен лимит запросов (429), попробуйте позже";
+        else if (err == L"HTTP 403") outErr = L"Яндекс.Диск: доступ запрещён (403)";
+        else outErr = L"Яндекс.Диск: не удалось получить ссылку (" + err + L")";
+        return false;
+    }
+    std::string u8;
+    int n = WideCharToMultiByte(CP_UTF8, 0, body.c_str(), (int)body.size(), nullptr, 0, nullptr, nullptr);
+    if (n > 0) { u8.resize((size_t)n); WideCharToMultiByte(CP_UTF8, 0, body.c_str(), (int)body.size(), u8.data(), n, nullptr, nullptr); }
+    std::wstring href;
+    if (!jsonGetStringField(u8, "href", href) || href.empty()) {
+        outErr = L"Яндекс.Диск: в ответе API нет ссылки href";
+        return false;
+    }
+    outHref = href;
+    return true;
+}
+
+// ---------- Определение формата архива по магическим байтам ----------
+ArchiveKind CatalogDetectArchive(const std::wstring& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return ARCHIVE_UNKNOWN;
+    unsigned char b[8] = {};
+    f.read((char*)b, 8);
+    std::streamsize n = f.gcount();
+    if (n >= 4 && b[0] == 'P' && b[1] == 'K' && ((b[2] == 0x03 && b[3] == 0x04) || (b[2] == 0x05 && b[3] == 0x06)))
+        return ARCHIVE_ZIP;
+    if (n >= 6 && b[0] == 0x37 && b[1] == 0x7A && b[2] == 0xBC && b[3] == 0xAF && b[4] == 0x27 && b[5] == 0x1C)
+        return ARCHIVE_7Z;
+    if (n >= 6 && b[0] == 'R' && b[1] == 'a' && b[2] == 'r' && b[3] == '!' && b[4] == 0x1A && b[5] == 0x07)
+        return ARCHIVE_RAR;
+    return ARCHIVE_UNKNOWN;
+}
+
 // ---------- Cache ----------
 std::wstring CatalogCachePath() { return exeDir() + L"\\catalog-cache.json"; }
 
@@ -266,7 +344,10 @@ bool CatalogSaveCache(const CatalogData& data) {
 void CatalogStartRefresh(std::function<void(bool)> onDone) {
     std::thread([onDone]() {
         std::wstring body, err;
-        bool ok = CatalogHttpFetch(L"https://raw.githubusercontent.com/Andry33228/kds-fan-launcher/main/catalog.json", body, err);
+        std::wstring url = L"https://raw.githubusercontent.com/Andry33228/kds-fan-launcher/main/catalog.json";
+        wchar_t envUrl[2048] = {};
+        if (GetEnvironmentVariableW(L"KDS_CATALOG_URL", envUrl, 2048) > 0 && envUrl[0]) url = envUrl;
+        bool ok = CatalogHttpFetch(url, body, err);
         if (ok) {
             std::string utf8;
             int n = WideCharToMultiByte(CP_UTF8, 0, body.c_str(), (int)body.size(), nullptr, 0, nullptr, nullptr);
