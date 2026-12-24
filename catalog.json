@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "kds1-community-wiki",
+      "name": "Как достать соседа 1 — гид по модам (Wiki)",
+      "part": 1,
+      "type": "full",
+      "author": "Сообщество KDS",
+      "version": "1.0",
+      "size_mb": 0,
+      "description": "Ссылка на статью Wiki с обзором модов и сборок для первой части. Скачивание выполняется вручную со страницы автора.",
+      "url": "",
+      "source_url": "https://neighbours-from-hell.fandom.com/wiki/Neighbours_from_Hell",
+      "mode": "external",
+      "sha256": ""
+    },
+    {
+      "id": "kds2-community-wiki",
+      "name": "Как достать соседа 2 — гид по модам (Wiki)",
+      "part": 2,
+      "type": "bnd",
+      "author": "Сообщество KDS",
+      "version": "1.0",
+      "size_mb": 0,
+      "description": "Ссылка на статью Wiki с обзором модов и сборок для второй части.",
+      "url": "",
+      "source_url": "https://neighbours-from-hell.fandom.com/wiki/Neighbours_from_Hell_2",
+      "mode": "external",
+      "sha256": ""
+    }
+  ]
+}

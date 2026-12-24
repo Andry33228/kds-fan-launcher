@@ -1,0 +1,58 @@
+#pragma once
+#include <windows.h>
+#include <string>
+#include <vector>
+#include <atomic>
+#include <functional>
+
+struct CatalogItem {
+    std::wstring id;
+    std::wstring name;
+    int part = 1;
+    std::wstring type;
+    std::wstring author;
+    std::wstring version;
+    int sizeMb = 0;
+    std::wstring description;
+    std::wstring url;
+    std::wstring sourceUrl;
+    std::wstring mode;
+    std::wstring sha256;
+};
+
+struct CatalogData {
+    int version = 1;
+    std::vector<CatalogItem> items;
+};
+
+// JSON parsing
+bool CatalogParseJson(const std::string& utf8, CatalogData& out, std::wstring& err);
+
+// WinHTTP fetch
+bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring& err);
+
+// Cache
+std::wstring CatalogCachePath();
+bool CatalogLoadCache(CatalogData& out);
+bool CatalogSaveCache(const CatalogData& data);
+
+// Refresh (background)
+void CatalogStartRefresh(std::function<void(bool)> onDone);
+
+// Downloader
+struct DownloadProgress { long long downloaded = 0; long long total = 0; double speedBps = 0; };
+bool CatalogDownload(const std::wstring& url, const std::wstring& destPath,
+                     std::atomic<bool>& cancel, std::function<void(const DownloadProgress&)> progressCb,
+                     std::wstring& err);
+
+// SHA256 via bcrypt
+bool CatalogSha256File(const std::wstring& path, std::wstring& hexOut, std::wstring& err);
+bool CatalogVerifySha256(const std::wstring& path, const std::wstring& expected, std::wstring& err);
+
+// Unpack
+enum UnpackResult { UNPACK_OK, UNPACK_ZIPSLIP, UNPACK_TAR_MISSING, UNPACK_TAR_FAILED, UNPACK_UNKNOWN };
+UnpackResult CatalogUnpackZip(const std::wstring& zipPath, const std::wstring& destDir, std::wstring& err);
+UnpackResult CatalogUnpackTar(const std::wstring& archivePath, const std::wstring& destDir, std::wstring& err);
+
+// find game root
+std::wstring CatalogFindGameExe(const std::wstring& root);

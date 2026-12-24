@@ -18,6 +18,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <winhttp.h>
+#include "catalog.h"
 #include <bcrypt.h>
 
 #include <algorithm>
@@ -8610,7 +8611,7 @@ static void benchMark(const wchar_t* tag) {
 }
 
 // ----------------------------- каталог сборок (v1.1) -----------------------------
-struct CatalogItem { wstring id, name, url, sha256, kind, note; };
+// (CatalogItem moved to catalog.h)
 static std::vector<CatalogItem> g_catalog;
 static std::mutex g_catalogMtx;
 static HWND g_catList = nullptr, g_catProgress = nullptr, g_catStatus = nullptr;
