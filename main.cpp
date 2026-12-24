@@ -214,6 +214,7 @@ static void catalogLoadCache();
 static void catalogStartRefresh();
 static void catalogOnRefreshDone(bool, const std::wstring& = L"");
 static void openCatalogWindow();
+static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& paths, bool fromCatalog);
 HWND mkButton(HWND p, const wchar_t* t, int x, int y, int w, int h, int id);
 LRESULT CALLBACK HeaderSubclassProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 wstring srCategoryName(int cat);
@@ -7300,6 +7301,58 @@ void drawBanner(HDC hdc, const RECT& canvas, const RECT& paint) {
     }
 }
 
+// ----------------------------- Drag & Drop: UIPI + приём на дочерних окнах -----------------------------
+// Разрешаем WM_DROPFILES / WM_COPYDATA / WM_COPYGLOBALDATA сквозь UIPI (запуск от админа, Проводник — medium IL)
+static void allowDropMessagesThroughUIPI(HWND h) {
+    if (!h) return;
+    using Fn = BOOL(WINAPI*)(HWND, UINT, DWORD, PVOID);
+    static Fn fn = []() -> Fn {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        return u ? (Fn)GetProcAddress(u, "ChangeWindowMessageFilterEx") : nullptr;
+    }();
+    if (!fn) return;
+    fn(h, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    fn(h, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    fn(h, 0x0049, MSGFLT_ALLOW, nullptr); // WM_COPYGLOBALDATA
+}
+
+// Drop прилетает окну под курсором (дочерней панели/контролу) — пересылаем в корневое окно
+static LRESULT CALLBACK DropForwardSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, DropForwardSubclassProc, id);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (msg == WM_DROPFILES) {
+        HWND root = GetAncestor(hwnd, GA_ROOT);
+        if (root && root != hwnd && IsWindow(root))
+            return SendMessageW(root, WM_DROPFILES, wp, lp);
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+static BOOL CALLBACK EnableDropChildProc(HWND h, LPARAM) {
+    DragAcceptFiles(h, TRUE);
+    allowDropMessagesThroughUIPI(h);
+    SetWindowSubclass(h, DropForwardSubclassProc, 0xD0F1, 0);
+    return TRUE;
+}
+
+static void enableWindowDrop(HWND top) {
+    if (!top) return;
+    DragAcceptFiles(top, TRUE);
+    allowDropMessagesThroughUIPI(top);
+    EnumChildWindows(top, EnableDropChildProc, 0);
+}
+
+static void collectDropPaths(HDROP hDrop, std::vector<std::wstring>& out) {
+    if (!hDrop) return;
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < count; i++) {
+        wchar_t path[32768] = {};
+        if (DragQueryFileW(hDrop, i, path, 32768)) out.push_back(path);
+    }
+}
+
 // ----------------------------- главный WndProc -----------------------------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_APP + 1) { refreshAllLists(); return 0; } // отложенное обновление после переименования в списке
@@ -7464,79 +7517,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DROPFILES: {
-        g_achHoldPopup = true; // попапы достижений — после завершения drag&drop и его сообщений
         HDROP hDrop = (HDROP)wp;
-        UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
-        int added = 0;
-        std::vector<wstring> bndFolders;
-        std::vector<wstring> zipPaths;
-        for (UINT i = 0; i < count; i++) {
-            wchar_t path[MAX_PATH] = {};
-            DragQueryFileW(hDrop, i, path, MAX_PATH);
-            wstring pth = path;
-            if (isDir(pth)) {
-                if (addProfileFromDir(pth)) added++;
-            } else {
-                wstring low = lower(pth);
-                if (low.size() >= 4 && low.compare(low.size() - 4, 4, L".bnd") == 0) {
-                    wstring folder = parentDir(pth);
-                    bool seen = false;
-                    for (auto& f : bndFolders) if (lower(f) == lower(folder)) seen = true;
-                    if (!seen) bndFolders.push_back(folder);
-                } else if (low.size() >= 4 && low.compare(low.size() - 4, 4, L".zip") == 0) {
-                    zipPaths.push_back(pth);
-                }
-            }
-        }
+        std::vector<std::wstring> paths;
+        collectDropPaths(hDrop, paths);
         DragFinish(hDrop);
-        if (added > 0) refreshAllLists();
-        std::vector<int> newPackIdx;
-        int zipFail = 0;
-        for (auto& zp : zipPaths) {
-            wstring staging = g_appDir + L"\\backups\\zipmods\\" + profileKey(zp);
-            int extracted = extractBndsFromZip(zp, staging);
-            if (extracted > 0) {
-                int found = -1;
-                for (size_t k = 0; k < g.packs.size(); k++)
-                    if (lower(g.packs[k].folder) == lower(staging)) { found = (int)k; break; }
-                if (found < 0) {
-                    wstring nm = baseName(zp);
-                    if (nm.size() > 4) nm = nm.substr(0, nm.size() - 4);
-                    g.packs.push_back({nm, staging, L""});
-                    found = (int)g.packs.size() - 1;
-                }
-                newPackIdx.push_back(found);
-            } else zipFail++;
-        }
-        if (zipFail > 0)
-            MessageBoxW(hwnd, (L"В сброшенных .zip не найдено .bnd-модов: " + std::to_wstring(zipFail)).c_str(),
-                        L"Drag & Drop", MB_OK | MB_ICONINFORMATION);
-        for (auto& folder : bndFolders) {
-            int found = -1;
-            for (size_t k = 0; k < g.packs.size(); k++)
-                if (lower(g.packs[k].folder) == lower(folder)) { found = (int)k; break; }
-            if (found < 0) {
-                g.packs.push_back({baseName(folder), folder, L""});
-                found = (int)g.packs.size() - 1;
-            }
-            newPackIdx.push_back(found);
-        }
-        if (!newPackIdx.empty()) {
-            saveData();
-            fillPackList();
-            if (MessageBoxW(hwnd, L"Найдены .bnd-файлы. Установить их как мод на активную сборку?\r\n(оригинальные .bnd будут сохранены в backups\\)",
-                            L"Drag & Drop", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                bool anyInstalled = false;
-                for (int idx : newPackIdx) if (installPack(idx)) anyInstalled = true;
-                fillPackList();
-                if (anyInstalled) achMarkEvent(EV_MODDER);
-            }
-        } else if (added > 0) {
-            MessageBoxW(hwnd, (L"Добавлено сборок: " + std::to_wstring(added)).c_str(),
-                        L"Drag & Drop", MB_OK | MB_ICONINFORMATION);
-        }
-        g_achHoldPopup = false;
-        checkAchievements(true); // попап — после всех сообщений drag&drop
+        handleDroppedItems(hwnd, paths, false);
         return 0;
     }
     case WM_HOTKEY:
@@ -8612,6 +8597,7 @@ static CatalogData g_catData;
 static bool g_catDownloading = false;
 static bool g_catFilterSel = false;
 static HWND g_catBtnDownload = nullptr, g_catBtnSource = nullptr, g_catBtnCancel = nullptr, g_catBtnClose = nullptr, g_catBtnBrowse = nullptr, g_catBtnRefresh = nullptr;
+static HWND g_catBtnFile = nullptr, g_catChkTopmost = nullptr;
 static int g_catSel = -1;
 static std::wstring g_catWorkDir;
 static HICON g_catIconBig = nullptr, g_catIconSmall = nullptr;
@@ -8624,6 +8610,7 @@ static std::wstring catInstallDir() {
     std::wstring s = buf;
     if (s.empty()) s = L"Mods";
     if (s.size() > 1 && s[1] != L':' && s[0] != L'\\' && s[0] != L'/') s = exeDir() + L"\\" + s;
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
     return s;
 }
 static void catUpdateDetails() {
@@ -8969,6 +8956,263 @@ static LRESULT CALLBACK CatProgressSubclassProc(HWND hwnd, UINT msg, WPARAM wp, 
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+// ----------------------------- общая обработка Drag & Drop / «Из файла…» -----------------------------
+static void catApplyTopmost(bool on) {
+    if (on) {
+        if (g_main && IsWindow(g_main)) SetWindowPos(g_main, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (g_catDlg && IsWindow(g_catDlg)) SetWindowPos(g_catDlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        if (g_catDlg && IsWindow(g_catDlg)) SetWindowPos(g_catDlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (g_main && IsWindow(g_main)) SetWindowPos(g_main, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+static bool catEndsWith(const std::wstring& s, const wchar_t* ext) {
+    size_t n = wcslen(ext);
+    return s.size() >= n && _wcsicmp(s.c_str() + s.size() - n, ext) == 0;
+}
+static bool copyDirRecursive(const std::wstring& src, const std::wstring& dst) {
+    if (!isDir(src)) return false;
+    ensureDir(dst);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring s = src + L"\\" + fd.cFileName;
+        std::wstring d = dst + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!copyDirRecursive(s, d)) ok = false;
+        } else {
+            if (!CopyFileW(s.c_str(), d.c_str(), FALSE)) ok = false;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+static bool copyDirContents(const std::wstring& src, const std::wstring& dst) {
+    ensureDir(dst);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring s = src + L"\\" + fd.cFileName;
+        std::wstring d = dst + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!copyDirRecursive(s, d)) ok = false;
+        } else {
+            if (!CopyFileW(s.c_str(), d.c_str(), FALSE)) ok = false;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+static void deleteDirRecursive(const std::wstring& dir) {
+    if (dir.empty() || !isDir(dir)) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring p = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) deleteDirRecursive(p);
+            else { SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(p.c_str()); }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+static void collectBndFilesRecursive(const std::wstring& dir, std::vector<std::wstring>& out) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring p = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) collectBndFilesRecursive(p, out);
+        else if (catEndsWith(fd.cFileName, L".bnd")) out.push_back(p);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// Единая обработка сброшенных/выбранных путей для главного окна и KDS Catalog
+static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& paths, bool fromCatalog) {
+    if (paths.empty()) return;
+    g_achHoldPopup = true;
+    int addedProfiles = 0, updatedProfiles = 0, failed = 0;
+    std::vector<std::wstring> packFolders;
+    std::vector<std::wstring> failMessages;
+    std::wstring lastStatus;
+
+    for (const auto& pth : paths) {
+        if (isDir(pth)) {
+            bool existed = false;
+            for (auto& pr : g.profiles) if (lower(pr.dir) == lower(pth)) { existed = true; break; }
+            if (addProfileFromDir(pth)) {
+                if (existed) updatedProfiles++; else addedProfiles++;
+                lastStatus = existed ? L"Сборка уже в профилях" : (L"Сборка добавлена: " + baseName(pth));
+            }
+            continue;
+        }
+        if (catEndsWith(pth, L".bnd")) {
+            std::wstring folder = parentDir(pth);
+            bool seen = false;
+            for (auto& f : packFolders) if (lower(f) == lower(folder)) { seen = true; break; }
+            if (!seen) packFolders.push_back(folder);
+            lastStatus = L"Найден .bnd-мод — можно установить на активную сборку";
+            continue;
+        }
+        ArchiveKind ak = CatalogDetectArchive(pth);
+        if (ak == ARCHIVE_UNKNOWN) {
+            failed++;
+            failMessages.push_back(baseName(pth) + L": файл не является архивом (ZIP/7z/RAR)");
+            continue;
+        }
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring staging = std::wstring(tmp) + L"kds_drop_" + profileKey(pth) + L"_" + std::to_wstring(GetTickCount64());
+        ensureDir(staging);
+        std::wstring err;
+        UnpackResult ur = (ak == ARCHIVE_ZIP) ? CatalogUnpackZip(pth, staging, err)
+                                              : CatalogUnpackTar(pth, staging, err);
+        if (ur == UNPACK_ZIPSLIP) {
+            deleteDirRecursive(staging);
+            failed++;
+            failMessages.push_back(baseName(pth) + L": Zip Slip — архив содержит опасные пути и отклонён");
+            lastStatus = L"Zip Slip: архив отклонён";
+            continue;
+        }
+        if (ur == UNPACK_TAR_MISSING || ur == UNPACK_TAR_FAILED) {
+            deleteDirRecursive(staging);
+            failed++;
+            failMessages.push_back(baseName(pth) + L": не удалось распаковать 7z/RAR" + (err.empty() ? L"" : (L" (" + err + L")")));
+            lastStatus = L"Не удалось распаковать 7z/RAR";
+            if (!pth.empty()) catRevealInExplorer(pth);
+            continue;
+        }
+        if (ur != UNPACK_OK) {
+            deleteDirRecursive(staging);
+            failed++;
+            failMessages.push_back(baseName(pth) + L": не удалось распаковать архив" + (err.empty() ? L"" : (L" — " + err)));
+            continue;
+        }
+
+        // 1) Сборка игры внутри архива?
+        std::wstring exe = CatalogFindGameExe(staging);
+        if (!exe.empty()) {
+            std::wstring exeDirP = parentDir(exe);
+            std::wstring rootInStaging, exeRel;
+            if (lower(baseName(exeDirP)) == L"bin") { rootInStaging = parentDir(exeDirP); exeRel = L"bin\\" + baseName(exe); }
+            else { rootInStaging = exeDirP; exeRel = baseName(exe); }
+            std::wstring destBase = fromCatalog ? catInstallDir() : (exeDir() + L"\\Mods");
+            ensureDir(destBase);
+            std::wstring nm = baseName(pth);
+            size_t dot = nm.find_last_of(L'.');
+            if (dot != std::wstring::npos && dot > 0) nm = nm.substr(0, dot);
+            if (nm.empty()) nm = L"mod";
+            std::wstring destRoot;
+            if (lower(rootInStaging) == lower(staging)) {
+                destRoot = destBase + L"\\" + nm;
+                ensureDir(destRoot);
+                copyDirContents(staging, destRoot);
+            } else {
+                std::wstring rel = rootInStaging.substr(staging.size());
+                while (!rel.empty() && (rel[0] == L'\\' || rel[0] == L'/')) rel.erase(rel.begin());
+                destRoot = rel.empty() ? (destBase + L"\\" + nm) : (destBase + L"\\" + rel);
+                ensureDir(parentDir(destRoot));
+                copyDirRecursive(rootInStaging, destRoot);
+            }
+            deleteDirRecursive(staging);
+            bool dup = false;
+            for (auto& pr : g.profiles) if (lower(pr.dir) == lower(destRoot)) { dup = true; break; }
+            if (!dup) {
+                Profile np;
+                np.name = nm;
+                np.dir = destRoot;
+                np.exeRel = exeRel;
+                np.part = 1;
+                np.part = detectPart(np);
+                g.profiles.push_back(np);
+                g.activeProfile = (int)g.profiles.size() - 1;
+                addedProfiles++;
+                lastStatus = L"Сборка установлена и добавлена в профили: " + nm;
+            } else {
+                updatedProfiles++;
+                lastStatus = L"Сборка уже была в профилях — файлы обновлены: " + nm;
+            }
+            continue;
+        }
+
+        // 2) .bnd-моды внутри архива?
+        std::vector<std::wstring> bndFiles;
+        collectBndFilesRecursive(staging, bndFiles);
+        if (!bndFiles.empty()) {
+            std::wstring packDir = g_appDir + L"\\backups\\zipmods\\" + profileKey(pth);
+            ensureDir(packDir);
+            for (auto& b : bndFiles) CopyFileW(b.c_str(), (packDir + L"\\" + baseName(b)).c_str(), FALSE);
+            deleteDirRecursive(staging);
+            bool seen = false;
+            for (auto& f : packFolders) if (lower(f) == lower(packDir)) { seen = true; break; }
+            if (!seen) packFolders.push_back(packDir);
+            lastStatus = L"Найдены .bnd-моды — можно установить на активную сборку";
+            continue;
+        }
+
+        deleteDirRecursive(staging);
+        failed++;
+        failMessages.push_back(baseName(pth) + L": внутри не найден game.exe или .bnd-моды");
+    }
+
+    // Папки .bnd-модов и извлечённые из архивов .bnd — в список сборок-модов (без дубликатов)
+    std::vector<int> newPackIdx;
+    for (auto& folder : packFolders) {
+        int found = -1;
+        for (size_t k = 0; k < g.packs.size(); k++)
+            if (lower(g.packs[k].folder) == lower(folder)) { found = (int)k; break; }
+        if (found < 0) {
+            g.packs.push_back({baseName(folder), folder, L""});
+            found = (int)g.packs.size() - 1;
+        }
+        if (found >= 0) newPackIdx.push_back(found);
+    }
+
+    if (addedProfiles > 0 || updatedProfiles > 0 || !newPackIdx.empty()) {
+        saveData();
+        refreshAllLists();
+    }
+    if (!newPackIdx.empty()) {
+        std::vector<int> uniq = newPackIdx;
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        if (MessageBoxW(owner, L"Найдены .bnd-моды. Установить их как мод на активную сборку?\r\n(оригинальные .bnd будут сохранены в backups\\)",
+                        L"Drag & Drop", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            bool anyInstalled = false;
+            for (int idx : uniq) if (installPack(idx)) anyInstalled = true;
+            fillPackList();
+            if (anyInstalled) { achMarkEvent(EV_MODDER); lastStatus = L".bnd-мод установлен"; }
+        }
+    } else if (addedProfiles > 0) {
+        MessageBoxW(owner, (L"Добавлено сборок: " + std::to_wstring(addedProfiles)).c_str(),
+                    L"Drag & Drop", MB_OK | MB_ICONINFORMATION);
+    }
+    if (!failMessages.empty()) {
+        std::wstring msg = L"Не удалось обработать:\r\n";
+        for (size_t i = 0; i < failMessages.size(); i++) {
+            if (i) msg += L"\r\n";
+            msg += failMessages[i];
+        }
+        MessageBoxW(owner, msg.c_str(), L"Drag & Drop", MB_OK | MB_ICONWARNING);
+    }
+    if (fromCatalog && g_catStatus && IsWindow(g_catStatus)) {
+        if (!lastStatus.empty()) SetWindowTextW(g_catStatus, lastStatus.c_str());
+        else if (failed > 0) SetWindowTextW(g_catStatus, L"Ошибка Drag & Drop");
+    }
+    g_achHoldPopup = false;
+    checkAchievements(true);
+}
+
 static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -8982,19 +9226,23 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         addCol(g_catList, 3, L"Автор", 140);
         addCol(g_catList, 4, L"Размер", 80);
         addCol(g_catList, 5, L"Способ", 100);
-        g_catSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, SC(10), SC(10), SC(260), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
+        g_catSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, SC(10), SC(10), SC(240), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
         if (g_catSearch) {
             SendMessageW(g_catSearch, WM_SETFONT, (WPARAM)g_font, TRUE);
             SetWindowSubclass(g_catSearch, CatEditSubclassProc, 0xE201, 0);
             SetWindowTheme(g_catSearch, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
-        g_catFilter = mk(hwnd, L"COMBOBOX", L"", 280, 10, 140, 120, 2003,
+        g_catFilter = mk(hwnd, L"COMBOBOX", L"", 258, 10, 140, 120, 2003,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_OWNERDRAWVARIABLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL);
         const wchar_t* filters[] = { L"Все", L"КДС 1", L"КДС 2", L".bnd" };
         for (auto f : filters) SendMessageW(g_catFilter, CB_ADDSTRING, 0, (LPARAM)f);
         SendMessageW(g_catFilter, CB_SETCURSEL, 0, 0);
         themeComboBox(g_catFilter, g.darkTheme);
-        g_catBtnRefresh = mkButton(hwnd, L"Обновить", SC(430), SC(10), SC(100), SC(26), 2004);
+        g_catBtnRefresh = mkButton(hwnd, L"Обновить", 406, 10, 98, 26, 2004);
+        g_catBtnFile = mkButton(hwnd, L"Из файла…", 512, 10, 98, 26, 2015);
+        g_catChkTopmost = mk(hwnd, L"BUTTON", L"Поверх окон", 618, 10, 112, 24, 2016,
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+        if (g_catChkTopmost) SendMessageW(g_catChkTopmost, BM_SETCHECK, BST_UNCHECKED, 0);
         g_catDesc = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL, SC(10), SC(330), SC(720), SC(80), hwnd, (HMENU)2005, GetModuleHandleW(nullptr), nullptr);
         if (g_catDesc) {
             SendMessageW(g_catDesc, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -9007,17 +9255,17 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowSubclass(g_catInstallDir, CatEditSubclassProc, 0xE203, 0);
             SetWindowTheme(g_catInstallDir, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
-        g_catBtnBrowse = mkButton(hwnd, L"Изменить…", SC(590), SC(420), SC(140), SC(26), 2007);
+        g_catBtnBrowse = mkButton(hwnd, L"Изменить…", 590, 420, 140, 26, 2007);
         g_catProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, SC(10), SC(455), SC(720), SC(18), hwnd, (HMENU)2008, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_catProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
         SetWindowTheme(g_catProgress, L"", L"");
         SetWindowSubclass(g_catProgress, CatProgressSubclassProc, 0xE204, 0);
         g_catStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, SC(10), SC(478), SC(720), SC(20), hwnd, (HMENU)2009, GetModuleHandleW(nullptr), nullptr);
         if (g_catStatus) SendMessageW(g_catStatus, WM_SETFONT, (WPARAM)g_font, TRUE);
-        g_catBtnDownload = mkButton(hwnd, L"Скачать и установить", SC(10), SC(505), SC(180), SC(30), 2010);
-        g_catBtnCancel = mkButton(hwnd, L"Отмена", SC(390), SC(505), SC(100), SC(30), 2012);
-        g_catBtnSource = mkButton(hwnd, L"Источник", SC(500), SC(505), SC(100), SC(30), 2014);
-        g_catBtnClose = mkButton(hwnd, L"Закрыть", SC(610), SC(505), SC(100), SC(30), 2013);
+        g_catBtnDownload = mkButton(hwnd, L"Скачать и установить", 10, 505, 180, 30, 2010);
+        g_catBtnCancel = mkButton(hwnd, L"Отмена", 390, 505, 100, 30, 2012);
+        g_catBtnSource = mkButton(hwnd, L"Источник", 500, 505, 100, 30, 2014);
+        g_catBtnClose = mkButton(hwnd, L"Закрыть", 610, 505, 100, 30, 2013);
         catSetDownloading(false);
         applyDwmDarkMode(hwnd, g.darkTheme);
         CatalogLoadCache(g_catData);
@@ -9028,6 +9276,15 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else
                 SetWindowTextW(g_catStatus, (L"Загружено модов: " + std::to_wstring(g_catData.items.size())).c_str());
         }
+        enableWindowDrop(hwnd);
+        return 0;
+    }
+    case WM_DROPFILES: {
+        HDROP hDrop = (HDROP)wp;
+        std::vector<std::wstring> paths;
+        collectDropPaths(hDrop, paths);
+        DragFinish(hDrop);
+        handleDroppedItems(hwnd, paths, true);
         return 0;
     }
     case WM_APP_CATALOG_REFRESH_DONE: {
@@ -9094,6 +9351,23 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 wchar_t path[MAX_PATH]; if (SHGetPathFromIDListW(pidl, path)) SetWindowTextW(g_catInstallDir, path);
                 CoTaskMemFree(pidl);
             }
+        } else if (id == 2015) {
+            wchar_t file[MAX_PATH] = {};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFilter = L"Архивы и моды (*.zip;*.7z;*.rar;*.bnd)\0*.zip;*.7z;*.rar;*.bnd\0Все файлы (*.*)\0*.*\0";
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrTitle = L"Выбрать архив или .bnd-мод";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+            if (GetOpenFileNameW(&ofn)) {
+                std::vector<std::wstring> one{ file };
+                handleDroppedItems(hwnd, one, true);
+            }
+        } else if (id == 2016) {
+            bool on = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            catApplyTopmost(on);
         } else if (id == 2010) {
             if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catStartInstall(g_catData.items[g_catSel]);
         } else if (id == 2014) {
@@ -9187,7 +9461,10 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY: {
+        if (g_catChkTopmost && SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED) catApplyTopmost(false);
         g_catDlg = nullptr;
+        g_catBtnFile = nullptr;
+        g_catChkTopmost = nullptr;
         if (g_catIconBig) { DestroyIcon(g_catIconBig); g_catIconBig = nullptr; }
         if (g_catIconSmall) { DestroyIcon(g_catIconSmall); g_catIconSmall = nullptr; }
         return 0;
@@ -9400,7 +9677,7 @@ if (g_newYearSnow && g_main) {
 
     applyTheme(g.darkTheme);
     benchMark(L"applyTheme");
-    DragAcceptFiles(hwnd, TRUE);
+    enableWindowDrop(hwnd);
     {
         WNDCLASSW oc{};
         oc.lpfnWndProc = OverlayProc;
