@@ -8615,6 +8615,9 @@ static void benchMark(const wchar_t* tag) {
 static std::vector<CatalogItem> g_catalog;
 static std::mutex g_catalogMtx;
 static HWND g_catList = nullptr, g_catProgress = nullptr, g_catStatus = nullptr;
+static HWND g_catSearch = nullptr, g_catFilter = nullptr, g_catDesc = nullptr, g_catInstallDir = nullptr;
+static CatalogData g_catData;
+static bool g_catDownloading = false;
 static std::atomic<bool> g_catCancel{false};
 
 static void catalogLoadCache() {
@@ -8648,13 +8651,95 @@ static void catalogOnThemeChanged() {
         InvalidateRect(g_catDlg, nullptr, TRUE);
     }
 }
+static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_catList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
+            SC(10), SC(70), SC(700), SC(260), hwnd, (HMENU)2001, GetModuleHandleW(nullptr), nullptr);
+        ListView_SetExtendedListViewStyle(g_catList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        // columns
+        LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH;
+        const wchar_t* names[] = { L"Название", L"Часть", L"Тип", L"Автор", L"Размер", L"Способ" };
+        int widths[] = { 220, 60, 70, 140, 80, 100 };
+        for (int i = 0; i < 6; i++) { col.pszText = (LPWSTR)names[i]; col.cx = SC(widths[i]); ListView_InsertColumn(g_catList, i, &col); }
+        g_catSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE, SC(10), SC(10), SC(260), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
+        g_catFilter = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, SC(280), SC(10), SC(140), SC(120), hwnd, (HMENU)2003, GetModuleHandleW(nullptr), nullptr);
+        const wchar_t* filters[] = { L"Все", L"КДС 1", L"КДС 2", L".bnd" };
+        for (auto f : filters) SendMessageW(g_catFilter, CB_ADDSTRING, 0, (LPARAM)f);
+        SendMessageW(g_catFilter, CB_SETCURSEL, 0, 0);
+        mkButton(hwnd, L"Обновить", SC(430), SC(10), SC(100), SC(26), 2004);
+        g_catDesc = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL, SC(10), SC(340), SC(700), SC(90), hwnd, (HMENU)2005, GetModuleHandleW(nullptr), nullptr);
+        g_catInstallDir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"Mods\\", WS_CHILD | WS_VISIBLE, SC(10), SC(440), SC(560), SC(26), hwnd, (HMENU)2006, GetModuleHandleW(nullptr), nullptr);
+        mkButton(hwnd, L"Изменить…", SC(580), SC(440), SC(130), SC(26), 2007);
+        g_catProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, SC(10), SC(475), SC(700), SC(18), hwnd, (HMENU)2008, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(g_catProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        g_catStatus = CreateWindowExW(0, L"STATIC", L"Готово", WS_CHILD | WS_VISIBLE, SC(10), SC(498), SC(700), SC(20), hwnd, (HMENU)2009, GetModuleHandleW(nullptr), nullptr);
+        mkButton(hwnd, L"Скачать и установить", SC(10), SC(525), SC(170), SC(30), 2010);
+        mkButton(hwnd, L"Открыть страницу", SC(190), SC(525), SC(150), SC(30), 2011);
+        mkButton(hwnd, L"Отмена", SC(350), SC(525), SC(100), SC(30), 2012);
+        mkButton(hwnd, L"Закрыть", SC(460), SC(525), SC(100), SC(30), 2013);
+        applyDwmDarkMode(hwnd, g.darkTheme);
+        // load cache
+        CatalogLoadCache(g_catData);
+        // populate
+        for (auto& it : g_catData.items) {
+            LVITEMW lvi{}; lvi.mask = LVIF_TEXT; lvi.iItem = ListView_GetItemCount(g_catList);
+            lvi.pszText = (LPWSTR)it.name.c_str();
+            int idx = ListView_InsertItem(g_catList, &lvi);
+            ListView_SetItemText(g_catList, idx, 1, (LPWSTR)std::to_wstring(it.part).c_str());
+            ListView_SetItemText(g_catList, idx, 2, (LPWSTR)it.type.c_str());
+            ListView_SetItemText(g_catList, idx, 3, (LPWSTR)it.author.c_str());
+            ListView_SetItemText(g_catList, idx, 4, (LPWSTR)(std::to_wstring(it.sizeMb) + L" МБ").c_str());
+            ListView_SetItemText(g_catList, idx, 5, (LPWSTR)it.mode.c_str());
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == 2004) { // refresh
+            CatalogStartRefresh([](bool ok) {
+                if (g_catDlg && IsWindow(g_catDlg)) PostMessageW(g_catDlg, WM_APP_CATALOG_REFRESH_DONE, ok ? 1 : 0, 0);
+            });
+        } else if (id == 2013) {
+            DestroyWindow(hwnd);
+        } else if (id == 2012) {
+            g_catCancel.store(true);
+        }
+        return 0;
+    }
+    case WM_CLOSE: {
+        if (g_catDownloading) {
+            int r = MessageBoxW(hwnd, L"Идёт загрузка. Отменить?", L"Каталог", MB_YESNO);
+            if (r != IDYES) return 0;
+            g_catCancel.store(true);
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_DESTROY: {
+        g_catDlg = nullptr;
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static void openCatalogWindow() {
     if (g_catDlg && IsWindow(g_catDlg)) { SetForegroundWindow(g_catDlg); return; }
-    g_catDlg = CreateWindowExW(0, L"STATIC", L"Каталог сборок", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, SC(720), SC(520), g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!g_catDlg) return;
-    applyDwmDarkMode(g_catDlg, g.darkTheme);
-    ShowWindow(g_catDlg, SW_SHOW);
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = CatWndProc; wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"KDSCatalog"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIcon(GetModuleHandleW(nullptr), L"APP_ICON");
+        RegisterClassExW(&wc); reg = true;
+    }
+    RECT rc{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
+    int w = SC(720), h = SC(570);
+    int x = rc.left + (rc.right - rc.left - w) / 2;
+    int y = rc.top + (rc.bottom - rc.top - h) / 2;
+    g_catDlg = CreateWindowExW(0, L"KDSCatalog", L"Каталог сборок и модов", WS_OVERLAPPEDWINDOW,
+        x, y, w, h, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (g_catDlg) { ShowWindow(g_catDlg, SW_SHOW); UpdateWindow(g_catDlg); }
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
