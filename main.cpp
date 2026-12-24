@@ -5951,18 +5951,83 @@ void updateProfileLabel() {
     updateWindowIcon();
     loadGameOptionsUi();
 }
+// Подгоняет ширины колонок ListView так, чтобы их сумма была ровно clientW - SC(18) - 2
+// (место под вертикальный скроллбар): без горизонтального скроллбара и пустого хвоста справа.
+static void fitListColumns(HWND lv, const int* baseLogical, int count, const int* flexCols, int flexCount, int clientW = -1) {
+    if (!lv || count <= 0 || count > 16) return;
+    if (clientW <= 0) {
+        RECT rc{}; GetClientRect(lv, &rc);
+        clientW = (int)(rc.right - rc.left);
+    }
+    int target = clientW - SC(18) - 2;
+    if (target < SC(20) * count) target = SC(20) * count;
+    int widths[16] = {};
+    long long sum = 0;
+    for (int i = 0; i < count; i++) {
+        widths[i] = SC(baseLogical[i]);
+        if (widths[i] < 1) widths[i] = 1;
+        sum += widths[i];
+    }
+    long long leftover = (long long)target - sum;
+    if (flexCount > 0 && leftover != 0) {
+        int effFlex = 0;
+        for (int k = 0; k < flexCount; k++) {
+            int idx = flexCols[k];
+            if (idx >= 0 && idx < count) effFlex++;
+        }
+        if (effFlex > 0) {
+            long long absL = leftover >= 0 ? leftover : -leftover;
+            long long q = absL / effFlex;
+            long long r = absL % effFlex;
+            int kk = 0;
+            for (int k = 0; k < flexCount; k++) {
+                int idx = flexCols[k];
+                if (idx < 0 || idx >= count) continue;
+                long long add = q + (kk < r ? 1 : 0);
+                if (leftover < 0) add = -add;
+                widths[idx] += (int)add;
+                if (widths[idx] < 1) widths[idx] = 1;
+                kk++;
+            }
+        }
+    }
+    int actual = 0;
+    for (int i = 0; i < count; i++) actual += widths[i];
+    int diff = target - actual;
+    if (diff != 0) {
+        int idx = (flexCount > 0 && flexCols[0] >= 0 && flexCols[0] < count) ? flexCols[0] : count - 1;
+        widths[idx] += diff;
+        if (widths[idx] < 1) widths[idx] = 1;
+    }
+    for (int i = 0; i < count; i++) ListView_SetColumnWidth(lv, i, widths[i]);
+}
+
 void fillProfileList() {
     if (!g_profList) return;
     ListView_DeleteAllItems(g_profList);
     for (size_t i = 0; i < g.profiles.size(); i++) {
+        Profile& pr = g.profiles[i];
         LVITEMW it{};
         it.mask = LVIF_TEXT; it.iItem = (int)i; it.iSubItem = 0;
-        it.pszText = (LPWSTR)g.profiles[i].name.data();
+        it.pszText = (LPWSTR)pr.name.data();
         ListView_InsertItem(g_profList, &it);
-        ListView_SetItemText(g_profList, (int)i, 1, (LPWSTR)g.profiles[i].dir.data());
-        ListView_SetItemText(g_profList, (int)i, 2, (LPWSTR)g.profiles[i].exeRel.data());
-        ListView_SetItemText(g_profList, (int)i, 3, ((int)i == g.activeProfile) ? (LPWSTR)L"да" : (LPWSTR)L"нет");
-        ListView_SetItemText(g_profList, (int)i, 4, g.profiles[i].original ? (LPWSTR)L"оригинал" : (LPWSTR)L"мод (нет)");
+        int dp = detectPart(pr);
+        std::wstring partStr;
+        if (pr.part == 3 || dp == 3 || isUnityProfile(pr)) partStr = L"Unity";
+        else if (pr.part == 2 || dp == 2) partStr = L"КДС 2";
+        else partStr = L"КДС 1";
+        ListView_SetItemText(g_profList, (int)i, 1, (LPWSTR)partStr.c_str());
+        ListView_SetItemText(g_profList, (int)i, 2, (LPWSTR)pr.dir.data());
+        ListView_SetItemText(g_profList, (int)i, 3, (LPWSTR)pr.exeRel.data());
+        ListView_SetItemText(g_profList, (int)i, 4, ((int)i == g.activeProfile) ? (LPWSTR)L"да" : (LPWSTR)L"нет");
+        ListView_SetItemText(g_profList, (int)i, 5, pr.original ? (LPWSTR)L"оригинал" : (LPWSTR)L"мод (нет)");
+    }
+    {
+        RECT lrc{}; GetClientRect(g_profList, &lrc);
+        int clientW = (int)(lrc.right - lrc.left);
+        const int base[] = { 175, 65, 190, 175, 60, 75 };
+        const int flex[] = { 2, 3 }; // остаток ширины — в «Папка» и «Exe»
+        fitListColumns(g_profList, base, 6, flex, 2, clientW);
     }
     if (g_chkProfOriginal) {
         Profile* ap = activeProfile();
@@ -5982,6 +6047,11 @@ void fillPackList() {
         bool onActive = ap && g.packs[i].installedDir == ap->dir;
         ListView_SetItemText(g_packList, (int)i, 2, onActive ? (LPWSTR)L"установлен на активную" :
                              (!g.packs[i].installedDir.empty() ? (LPWSTR)L"установлен на другую" : (LPWSTR)L"нет"));
+    }
+    {
+        const int base[] = { 250, 310, 200 };
+        const int flex[] = { 1 }; // остаток — в «Папка с .bnd»
+        fitListColumns(g_packList, base, 3, flex, 1);
     }
 }
 void refreshAllLists() {
@@ -6254,9 +6324,17 @@ void createModsPage(HWND p) {
              24, 30, 800, 32);
     g_profList = makeList(p, ID_PROFLIST, 24, 66, 800, 64);
     SetWindowLongPtrW(g_profList, GWL_STYLE, GetWindowLongPtrW(g_profList, GWL_STYLE) | LVS_EDITLABELS);
-    addCol(g_profList, 0, L"Сборка (F2 — переименовать)", 185); addCol(g_profList, 1, L"Папка", 260);
-    addCol(g_profList, 2, L"Exe", 100); addCol(g_profList, 3, L"Активна", 68);
-    addCol(g_profList, 4, L"Челлендж", 110);
+    addCol(g_profList, 0, L"Сборка (F2 — переименовать)", 175);
+    addCol(g_profList, 1, L"Часть", 65);
+    addCol(g_profList, 2, L"Папка", 190);
+    addCol(g_profList, 3, L"Exe", 175);
+    addCol(g_profList, 4, L"Активна", 60);
+    addCol(g_profList, 5, L"Челлендж", 75);
+    {
+        const int base[] = { 175, 65, 190, 175, 60, 75 };
+        const int flex[] = { 2, 3 }; // свободное место — в «Папка» и «Exe»
+        fitListColumns(g_profList, base, 6, flex, 2);
+    }
     mkButton(p, L"+ Добавить папку сборки…", 24, 140, 170, 28, ID_PROF_ADD);
     mkButton(p, L"Найти игры…", 200, 140, 95, 28, ID_PROF_FIND);
     mkButton(p, L"Сделать активной", 301, 140, 120, 28, ID_PROF_ACTIVE);
@@ -6277,7 +6355,14 @@ void createModsPage(HWND p) {
        WS_CHILD | WS_VISIBLE | BS_GROUPBOX);
     mkStatic(p, L"Перед установкой лаунчер сам сохраняет оригинальные .bnd в backups\\ рядом с собой — откат в один клик.", 24, 288, 800, 20);
     g_packList = makeList(p, ID_PACKLIST, 24, 310, 800, 100);
-    addCol(g_packList, 0, L".bnd-мод", 280); addCol(g_packList, 1, L"Папка с .bnd", 300); addCol(g_packList, 2, L"Статус", 220);
+    addCol(g_packList, 0, L".bnd-мод", 250);
+    addCol(g_packList, 1, L"Папка с .bnd", 310);
+    addCol(g_packList, 2, L"Статус", 200);
+    {
+        const int base[] = { 250, 310, 200 };
+        const int flex[] = { 1 };
+        fitListColumns(g_packList, base, 3, flex, 1);
+    }
     mkButton(p, L"+.bnd (папка)…", 24, 418, 120, 30, ID_PACK_ADD);
     mkButton(p, L"Установить", 152, 418, 120, 30, ID_PACK_INSTALL);
     mkButton(p, L"Распаковать…", 280, 418, 140, 30, ID_PACK_UNPACK);
@@ -7826,7 +7911,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (idx >= 0 && idx < (int)g.profiles.size()) {
                 g.profiles[idx].original = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 saveData();
-                ListView_SetItemText(g_profList, idx, 4, g.profiles[idx].original ? (LPWSTR)L"оригинал" : (LPWSTR)L"мод (нет)");
+                ListView_SetItemText(g_profList, idx, 5, g.profiles[idx].original ? (LPWSTR)L"оригинал" : (LPWSTR)L"мод (нет)");
             }
             return 0;
         }
@@ -8705,6 +8790,11 @@ static void catPopulate() {
     if (newRow >= 0) {
         ListView_SetItemState(g_catList, newRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
+    {
+        const int base[] = { 195, 60, 55, 200, 75, 85 };
+        const int flex[] = { 0, 3 };
+        fitListColumns(g_catList, base, 6, flex, 2);
+    }
     catUpdateButtons();
 }
 static bool catSelectItem(int idx) {
@@ -9383,12 +9473,17 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(g_catList, GWL_STYLE, GetWindowLongPtrW(g_catList, GWL_STYLE) | LVS_SHOWSELALWAYS);
         if (HWND hdr = ListView_GetHeader(g_catList)) SetWindowSubclass(hdr, HeaderSubclassProc, 0x11D12, 0);
         SetWindowTheme(g_catList, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-        addCol(g_catList, 0, L"Название", 220);
+        addCol(g_catList, 0, L"Название", 195);
         addCol(g_catList, 1, L"Часть", 60);
-        addCol(g_catList, 2, L"Тип", 70);
-        addCol(g_catList, 3, L"Автор", 140);
-        addCol(g_catList, 4, L"Размер", 80);
-        addCol(g_catList, 5, L"Способ", 100);
+        addCol(g_catList, 2, L"Тип", 55);
+        addCol(g_catList, 3, L"Автор", 200);
+        addCol(g_catList, 4, L"Размер", 75);
+        addCol(g_catList, 5, L"Способ", 85);
+        {
+            const int base[] = { 195, 60, 55, 200, 75, 85 };
+            const int flex[] = { 0, 3 }; // остаток — в «Название» и «Автор»
+            fitListColumns(g_catList, base, 6, flex, 2);
+        }
         g_catSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, SC(10), SC(10), SC(240), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
         if (g_catSearch) {
             SendMessageW(g_catSearch, WM_SETFONT, (WPARAM)g_font, TRUE);
