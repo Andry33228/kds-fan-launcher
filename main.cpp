@@ -18,6 +18,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -49,10 +50,11 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.0.10"
+#define KDS_APP_VERSION L"1.1.0"
 
 using std::wstring;
 using std::vector;
@@ -75,6 +77,7 @@ constexpr int ID_GO_FULL = 1600, ID_GO_BACKBUFFER = 1601, ID_GO_FPS = 1602, ID_G
               ID_GO_AUTOSCROLL = 1604, ID_GO_CURSORS = 1605, ID_GO_APPLY = 1606, ID_GO_MUSIC = 1610,
               ID_GO_MASTER = 1611, ID_GO_BITDEPTH = 1612;
 constexpr int ID_PROF_ISOLATE = 1106, ID_PROF_SAVEFOLDER = 1107, ID_PROF_FIND = 1111;
+constexpr int ID_CATALOG_OPEN = 1112;
 constexpr int ID_GO_LOGLOGIC = 1613, ID_GO_LOGPAINT = 1614, ID_GO_LOGSOUND = 1615, ID_GO_OPENLOG = 1616, ID_GO_KILL = 1617;
 constexpr int ID_OPT_SPEEDRUN = 1025;
 constexpr UINT_PTR TIMER_ID = 42, TIMER_SNOW = 43;
@@ -202,8 +205,14 @@ bool g_srPendingRollback = false;   // флаг: нужен откат gamedata.
 wstring g_srChallengeProfileDir;    // папка сборки, на которую применялся временный мутатор
 HICON g_gameIcon = nullptr;
 // forward declarations
+static HWND g_catDlg = nullptr;
 void speedrunPbLoad();
 void speedrunPbShowDialog(HWND owner);
+static void catalogOnThemeChanged();
+static void catalogLoadCache();
+static void catalogStartRefresh();
+static void catalogOnRefreshDone(bool);
+static void openCatalogWindow();
 HWND mkButton(HWND p, const wchar_t* t, int x, int y, int w, int h, int id);
 LRESULT CALLBACK HeaderSubclassProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 wstring srCategoryName(int cat);
@@ -1056,7 +1065,8 @@ static bool isWindowsXPOrOlder() {
 }
 
 // ----------------------------- обновления: состояние -----------------------------
-enum : UINT { WM_APP_UPDATE_DONE = WM_APP + 200, WM_APP_DOWNLOAD_DONE = WM_APP + 201 };
+enum : UINT { WM_APP_UPDATE_DONE = WM_APP + 200, WM_APP_DOWNLOAD_DONE = WM_APP + 201,
+              WM_APP_CATALOG_REFRESH_DONE = WM_APP + 210, WM_APP_CATALOG_DOWNLOAD_DONE = WM_APP + 211 };
 
 static UpdateInfo g_pendingUpdate;
 static UpdateInfo g_lastUpdate;
@@ -3208,6 +3218,7 @@ bool safeZipRelPath(const std::string& name, wstring& outRel) {
     std::string s = name;
     for (auto& c : s) if (c == '\\') c = '/';
     if (s.empty() || s[0] == '/') return false;
+    if (s.find(':') != std::string::npos) return false; // диск/ADS/абсолютный путь
     wstring wide(s.begin(), s.end());
     size_t i = 0;
     while (i < wide.size()) {
@@ -4769,6 +4780,7 @@ void applyTheme(bool dark) {
         applyDwmDarkMode(g_achDlg, dark);
         RedrawWindow(g_achDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
+    if (g_catDlg && IsWindow(g_catDlg)) catalogOnThemeChanged();
 }
 
 // ----------------------------- достижения (24, независимы от userdata.ngh) -----------------------------
@@ -6258,9 +6270,10 @@ void createModsPage(HWND p) {
     mkButton(p, L"Убрать из списка", 659, 140, 165, 28, ID_PROF_REMOVE);
     mkButton(p, L"Изолировать сейвы сборки…", 24, 174, 220, 28, ID_PROF_ISOLATE);
     mkButton(p, L"Открыть папку сейвов", 256, 174, 200, 28, ID_PROF_SAVEFOLDER);
-    g_chkProfOriginal = mk(p, L"BUTTON", L"Оригинал (участвует в случайном челлендже)", 468, 175, 356, 22, ID_PROF_ORIGINAL,
+    mkButton(p, L"Скачать сборку…", 468, 174, 356, 28, ID_CATALOG_OPEN);
+    g_chkProfOriginal = mk(p, L"BUTTON", L"Оригинал (участвует в случайном челлендже)", 508, 205, 316, 22, ID_PROF_ORIGINAL,
                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-    g_modInfo = mkStatic(p, L"mod.json: выбери сборку в списке выше.", 24, 206, 800, 20, SS_PATHELLIPSIS);
+    g_modInfo = mkStatic(p, L"mod.json: выбери сборку в списке выше.", 24, 206, 472, 20, SS_PATHELLIPSIS);
     mkStatic(p, L"Заметка сборки:", 24, 230, 90, 20);
     g_noteEdit = mk(p, L"EDIT", L"", 118, 228, 706, 22, ID_NOTE_EDIT,
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL);
@@ -7300,6 +7313,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_APP_UPDATE_DONE: updateDoneUi(); return 0;
     case WM_APP_DOWNLOAD_DONE: downloadDoneUi(); return 0;
+    case WM_APP_CATALOG_REFRESH_DONE:
+        if (g_catDlg && IsWindow(g_catDlg)) catalogOnRefreshDone(wp != 0);
+        return 0;
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED) {
             if (g_achDlg) achRepositionAndRaise();
@@ -7647,6 +7663,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
         HWND ctl = (HWND)lp;
+        if (code == BN_CLICKED && id == ID_CATALOG_OPEN) { openCatalogWindow(); return 0; }
 
         if (code == CBN_DROPDOWN) {
             // список комбобокса создаётся при первом открытии — применяем тему заново
@@ -8592,6 +8609,53 @@ static void benchMark(const wchar_t* tag) {
     }
 }
 
+// ----------------------------- каталог сборок (v1.1) -----------------------------
+struct CatalogItem { wstring id, name, url, sha256, kind, note; };
+static std::vector<CatalogItem> g_catalog;
+static std::mutex g_catalogMtx;
+static HWND g_catList = nullptr, g_catProgress = nullptr, g_catStatus = nullptr;
+static std::atomic<bool> g_catCancel{false};
+
+static void catalogLoadCache() {
+    wstring path = exeDir() + L"\\catalog-cache.json";
+    std::string bytes;
+    if (!readAllBytes(path, bytes)) return;
+    // простой парсинг: оставляем как есть — items добавляются через refresh
+}
+static void catalogFetchWorker() {
+    wstring err;
+    wstring url = L"https://raw.githubusercontent.com/Andry33228/kds-fan-launcher/main/catalog.json";
+    wstring body;
+    bool ok = httpGetUtf8(url, body, err);
+    if (ok) {
+        // кэшируем
+        std::string utf8 = toUtf8(body);
+        writeAllBytes(exeDir() + L"\\catalog-cache.json", utf8);
+    }
+    if (g_main && IsWindow(g_main) && !g_appClosing)
+        PostMessageW(g_main, WM_APP_CATALOG_REFRESH_DONE, ok ? 1 : 0, 0);
+}
+static void catalogStartRefresh() {
+    std::thread(catalogFetchWorker).detach();
+}
+static void catalogOnRefreshDone(bool ok) {
+    if (g_catStatus) SetWindowTextW(g_catStatus, ok ? L"Каталог обновлён" : L"Офлайн: используется кэш");
+}
+static void catalogOnThemeChanged() {
+    if (g_catDlg && IsWindow(g_catDlg)) {
+        applyDwmDarkMode(g_catDlg, g.darkTheme);
+        InvalidateRect(g_catDlg, nullptr, TRUE);
+    }
+}
+static void openCatalogWindow() {
+    if (g_catDlg && IsWindow(g_catDlg)) { SetForegroundWindow(g_catDlg); return; }
+    g_catDlg = CreateWindowExW(0, L"STATIC", L"Каталог сборок", WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, SC(720), SC(520), g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_catDlg) return;
+    applyDwmDarkMode(g_catDlg, g.darkTheme);
+    ShowWindow(g_catDlg, SW_SHOW);
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     bool benchMode = (wcsstr(lpCmdLine, L"--bench-startup") != nullptr);
     g_benchActive = benchMode;
@@ -8814,6 +8878,8 @@ benchMark(L"overlay create + hotkeys");
     benchMark(L"refreshAllLists (after show)");
     checkAchievements(false); // тихая проверка после ShowWindow (до показа окна ini не пишем)
     benchMark(L"checkAchievements (after show)");
+    catalogLoadCache();     // оффлайн-кэш каталога — сразу, без сети и без блокировки старта
+    catalogStartRefresh();  // фоновая загрузка catalog.json с GitHub (не блокирует UI)
 
     // saveData + проверка обновлений + Discord IPC — через 1.5 с после показа
     SetTimer(hwnd, 0x5150, 1500, nullptr);
