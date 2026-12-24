@@ -115,10 +115,33 @@ static bool expectChar(const std::string& s, size_t& i, char c) {
     return true;
 }
 
+static bool skipJsonValue(const std::string& s, size_t& i) {
+    skipWs(s, i);
+    if (i >= s.size()) return false;
+    char c = s[i];
+    if (c == '"') { std::string tmp; return parseJsonString(s, i, tmp); }
+    if (c == '{' || c == '[') {
+        char open = c, close = (c == '{') ? '}' : ']';
+        int depth = 0;
+        while (i < s.size()) {
+            char ch = s[i];
+            if (ch == '"') { std::string tmp; if (!parseJsonString(s, i, tmp)) return false; continue; }
+            if (ch == open) depth++;
+            else if (ch == close) { depth--; if (depth == 0) { i++; return true; } }
+            i++;
+        }
+        return false;
+    }
+    size_t start = i;
+    while (i < s.size() && !isspace((unsigned char)s[i]) && s[i] != ',' && s[i] != '}' && s[i] != ']') i++;
+    return i > start;
+}
+
 // Minimal JSON object parser for catalog: top-level { "version": N, "items": [ { ... } ] }
 bool CatalogParseJson(const std::string& utf8, CatalogData& out, std::wstring& err) {
     out = CatalogData{};
     size_t i = 0;
+    if (utf8.size() >= 3 && (unsigned char)utf8[0] == 0xEF && (unsigned char)utf8[1] == 0xBB && (unsigned char)utf8[2] == 0xBF) i = 3;
     skipWs(utf8, i);
     if (!expectChar(utf8, i, '{')) { err = L"ожидался '{'"; return false; }
     bool haveItems = false;
@@ -135,76 +158,74 @@ bool CatalogParseJson(const std::string& utf8, CatalogData& out, std::wstring& e
         } else if (key == "items") {
             if (!expectChar(utf8, i, '[')) { err = L"ожидался '['"; return false; }
             skipWs(utf8, i);
-            if (i < utf8.size() && utf8[i] == ']') { i++; haveItems = true; continue; }
-            while (true) {
-                if (!expectChar(utf8, i, '{')) { err = L"объект item"; return false; }
-                CatalogItem it;
-                // parse fields
+            if (i < utf8.size() && utf8[i] == ']') {
+                i++; haveItems = true;
+            } else {
                 while (true) {
                     skipWs(utf8, i);
-                    if (i < utf8.size() && utf8[i] == '}') { i++; break; }
-                    std::string k;
-                    if (!parseJsonString(utf8, i, k)) { err = L"ключ item"; return false; }
-                    if (!expectChar(utf8, i, ':')) { err = L"':'"; return false; }
+                    if (i >= utf8.size() || utf8[i] != '{') { err = L"объект item"; return false; }
+                    i++;
+                    CatalogItem it;
                     skipWs(utf8, i);
-                    if (utf8[i] == '"') {
-                        std::string v;
-                        if (!parseJsonString(utf8, i, v)) { err = L"строка"; return false; }
-                        std::wstring wv = utf8ToWide(v);
-                        if (k == "id") it.id = wv;
-                        else if (k == "name") it.name = wv;
-                        else if (k == "type") it.type = wv;
-                        else if (k == "author") it.author = wv;
-                        else if (k == "version") it.version = wv;
-                        else if (k == "description") it.description = wv;
-                        else if (k == "url") it.url = wv;
-                        else if (k == "source_url" || k == "sourceUrl") it.sourceUrl = wv;
-                        else if (k == "mode") it.mode = wv;
-                        else if (k == "sha256") it.sha256 = wv;
-                    } else if (utf8[i] == 't' || utf8[i] == 'f') {
-                        // bool skip
-                        while (i < utf8.size() && (isalpha((unsigned char)utf8[i]))) i++;
-                    } else if (utf8[i] == 'n') {
-                        while (i < utf8.size() && (isalpha((unsigned char)utf8[i]))) i++;
-                    } else if (utf8[i] == '{' || utf8[i] == '[') {
-                        // skip nested by depth
-                        int depth = 0; char open = utf8[i];
-                        char close = (open == '{') ? '}' : ']';
-                        while (i < utf8.size()) { if (utf8[i] == open) depth++; else if (utf8[i] == close) { depth--; if (depth == 0) { i++; break; } } else if (utf8[i] == '"') { std::string tmp; if (!parseJsonString(utf8, i, tmp)) return false; continue; } i++; }
+                    if (i < utf8.size() && utf8[i] == '}') {
+                        i++;
                     } else {
-                        double v;
-                        if (!parseJsonNumber(utf8, i, v)) { err = L"число"; return false; }
-                        if (k == "part") it.part = (int)v;
-                        else if (k == "size_mb" || k == "sizeMb") it.sizeMb = (int)v;
+                        while (true) {
+                            skipWs(utf8, i);
+                            std::string k;
+                            if (!parseJsonString(utf8, i, k)) { err = L"ключ item"; return false; }
+                            if (!expectChar(utf8, i, ':')) { err = L"':'"; return false; }
+                            skipWs(utf8, i);
+                            if (i >= utf8.size()) { err = L"конец файла"; return false; }
+                            if (utf8[i] == '"') {
+                                std::string v;
+                                if (!parseJsonString(utf8, i, v)) { err = L"строка"; return false; }
+                                std::wstring wv = utf8ToWide(v);
+                                if (k == "id") it.id = wv;
+                                else if (k == "name") it.name = wv;
+                                else if (k == "type") it.type = wv;
+                                else if (k == "author") it.author = wv;
+                                else if (k == "version") it.version = wv;
+                                else if (k == "description") it.description = wv;
+                                else if (k == "url") it.url = wv;
+                                else if (k == "source_url" || k == "sourceUrl") it.sourceUrl = wv;
+                                else if (k == "mode") it.mode = wv;
+                                else if (k == "sha256") it.sha256 = wv;
+                            } else if (utf8[i] == 't' || utf8[i] == 'f' || utf8[i] == 'n') {
+                                if (!skipJsonValue(utf8, i)) { err = L"литерал"; return false; }
+                            } else if (utf8[i] == '{' || utf8[i] == '[') {
+                                if (!skipJsonValue(utf8, i)) { err = L"вложенный объект"; return false; }
+                            } else {
+                                double v;
+                                if (!parseJsonNumber(utf8, i, v)) { err = L"число"; return false; }
+                                if (k == "part") it.part = (int)(v + (v >= 0 ? 0.5 : -0.5));
+                                else if (k == "size_mb" || k == "sizeMb") it.sizeMb = (int)(v + (v >= 0 ? 0.5 : -0.5));
+                            }
+                            skipWs(utf8, i);
+                            if (i < utf8.size() && utf8[i] == ',') { i++; continue; }
+                            if (i < utf8.size() && utf8[i] == '}') { i++; break; }
+                            err = L"ожидался ',' или '}' в item";
+                            return false;
+                        }
                     }
+                    out.items.push_back(it);
                     skipWs(utf8, i);
-                    if (i < utf8.size() && utf8[i] == ',') { i++; continue; }
-                    if (i < utf8.size() && utf8[i] == '}') break;
+                    if (i < utf8.size() && utf8[i] == ',') { i++; skipWs(utf8, i); continue; }
+                    if (i < utf8.size() && utf8[i] == ']') { i++; break; }
+                    err = L"ожидался ',' или ']' в items";
+                    return false;
                 }
-                out.items.push_back(it);
-                skipWs(utf8, i);
-                if (i < utf8.size() && utf8[i] == ',') { i++; skipWs(utf8, i); continue; }
-                if (i < utf8.size() && utf8[i] == ']') { i++; break; }
-                break;
+                haveItems = true;
             }
-            haveItems = true;
         } else {
-            // skip value
-            if (utf8[i] == '"') { std::string tmp; parseJsonString(utf8, i, tmp); }
-            else if (utf8[i] == '{' || utf8[i] == '[') {
-                char open = utf8[i]; char close = open == '{' ? '}' : ']';
-                int depth = 0;
-                while (i < utf8.size()) { if (utf8[i] == open) depth++; else if (utf8[i] == close) { depth--; if (depth == 0) { i++; break; } } else if (utf8[i] == '"') { std::string tmp; if (!parseJsonString(utf8, i, tmp)) return false; continue; } i++; }
-            } else {
-                double v; parseJsonNumber(utf8, i, v);
-            }
+            if (!skipJsonValue(utf8, i)) { err = L"значение поля " + utf8ToWide(key); return false; }
         }
         skipWs(utf8, i);
         if (i < utf8.size() && utf8[i] == ',') { i++; continue; }
         if (i < utf8.size() && utf8[i] == '}') { i++; break; }
-        break;
+        err = L"ожидался ',' или '}'"; return false;
     }
-    if (!haveItems && out.items.empty()) { /* ok */ }
+    (void)haveItems;
     return true;
 }
 
@@ -341,7 +362,7 @@ bool CatalogSaveCache(const CatalogData& data) {
     return true;
 }
 
-void CatalogStartRefresh(std::function<void(bool)> onDone) {
+void CatalogStartRefresh(std::function<void(bool, const std::wstring&)> onDone) {
     std::thread([onDone]() {
         std::wstring body, err;
         std::wstring url = L"https://raw.githubusercontent.com/Andry33228/kds-fan-launcher/main/catalog.json";
@@ -356,7 +377,7 @@ void CatalogStartRefresh(std::function<void(bool)> onDone) {
             std::ofstream f(CatalogCachePath(), std::ios::binary | std::ios::trunc);
             f.write(utf8.data(), (std::streamsize)utf8.size());
         }
-        if (onDone) onDone(ok);
+        if (onDone) onDone(ok, ok ? L"" : err);
     }).detach();
 }
 

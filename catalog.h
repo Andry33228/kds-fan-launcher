@@ -52,7 +52,7 @@ bool CatalogLoadCache(CatalogData& out);
 bool CatalogSaveCache(const CatalogData& data);
 
 // Refresh (background)
-void CatalogStartRefresh(std::function<void(bool)> onDone);
+void CatalogStartRefresh(std::function<void(bool, const std::wstring&)> onDone);
 
 // Downloader
 struct DownloadProgress { long long downloaded = 0; long long total = 0; double speedBps = 0; };
