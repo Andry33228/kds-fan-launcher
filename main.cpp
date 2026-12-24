@@ -2490,10 +2490,7 @@ bool inflateRaw(const std::string& input, size_t startOffset, std::string& out) 
 }
 
 // ----------------------------- ZIP (.bnd — это ZIP) на своём inflate -----------------------------
-struct ZipEntryInfo { std::string name; uint16_t method = 0; uint32_t compSize = 0, uncompSize = 0; size_t dataOff = 0; };
-bool parseZipEntries(const std::string& bytes, std::vector<ZipEntryInfo>& out);
-bool extractZipEntryData(const std::string& bytes, const ZipEntryInfo& e, std::string& outData);
-
+// ZipEntryInfo + parseZipEntries/extractZipEntryData/safeZipRelPath/extractZipAllTo — объявлены в catalog.h, реализуются ниже.
 // Читаем folder из game.xml внутри gamedata.bnd (если на диске нет game.xml — моды/репаки/портативки)
 // Кэш папки сейва из gamedata.bnd по пути к bnd: валидируется размером/меткой времени,
 // поэтому автоматически сбрасывается при установке/откате модов или изменении файла.
@@ -8618,6 +8615,71 @@ static HWND g_catList = nullptr, g_catProgress = nullptr, g_catStatus = nullptr;
 static HWND g_catSearch = nullptr, g_catFilter = nullptr, g_catDesc = nullptr, g_catInstallDir = nullptr;
 static CatalogData g_catData;
 static bool g_catDownloading = false;
+static bool g_catFilterSel = false;
+static HWND g_catBtnDownload = nullptr, g_catBtnOpen = nullptr, g_catBtnSource = nullptr, g_catBtnCancel = nullptr, g_catBtnClose = nullptr, g_catBtnBrowse = nullptr, g_catBtnRefresh = nullptr;
+static int g_catSel = -1;
+static std::wstring g_catWorkDir;
+
+static std::wstring catInstallDir() {
+    wchar_t buf[1024] = {};
+    if (g_catInstallDir) GetWindowTextW(g_catInstallDir, buf, 1024);
+    std::wstring s = buf;
+    if (s.empty()) s = L"Mods";
+    if (s.size() > 1 && s[1] != L':' && s[0] != L'\\' && s[0] != L'/') s = exeDir() + L"\\" + s;
+    return s;
+}
+static void catUpdateDetails() {
+    int idx = g_catSel;
+    if (!g_catDesc) return;
+    if (idx < 0 || idx >= (int)g_catData.items.size()) { SetWindowTextW(g_catDesc, L""); return; }
+    auto& it = g_catData.items[idx];
+    std::wstring txt = it.description + L"\r\n\r\nАвтор: " + it.author + L"   Версия: " + it.version + L"   Размер: " + std::to_wstring(it.sizeMb) + L" МБ";
+    SetWindowTextW(g_catDesc, txt.c_str());
+}
+static void catSetDownloading(bool d) {
+    g_catDownloading = d;
+    if (g_catBtnDownload) EnableWindow(g_catBtnDownload, !d);
+    if (g_catBtnCancel) EnableWindow(g_catBtnCancel, d);
+}
+static void catPopulate() {
+    if (!g_catList) return;
+    ListView_DeleteAllItems(g_catList);
+    wchar_t sbuf[256] = {};
+    if (g_catSearch) GetWindowTextW(g_catSearch, sbuf, 256);
+    std::wstring q = sbuf;
+    std::transform(q.begin(), q.end(), q.begin(), ::towlower);
+    int filt = g_catFilter ? (int)SendMessageW(g_catFilter, CB_GETCURSEL, 0, 0) : 0;
+    for (auto& it : g_catData.items) {
+        if (filt == 1 && it.part != 1) continue;
+        if (filt == 2 && it.part != 2) continue;
+        if (filt == 3 && it.type != L"bnd") continue;
+        if (!q.empty()) {
+            std::wstring nm = it.name; std::transform(nm.begin(), nm.end(), nm.begin(), ::towlower);
+            if (nm.find(q) == std::wstring::npos) continue;
+        }
+        LVITEMW lvi{}; lvi.mask = LVIF_TEXT; lvi.iItem = ListView_GetItemCount(g_catList);
+        lvi.pszText = (LPWSTR)it.name.c_str();
+        int idx = ListView_InsertItem(g_catList, &lvi);
+        ListView_SetItemText(g_catList, idx, 1, (LPWSTR)std::to_wstring(it.part).c_str());
+        ListView_SetItemText(g_catList, idx, 2, (LPWSTR)it.type.c_str());
+        ListView_SetItemText(g_catList, idx, 3, (LPWSTR)it.author.c_str());
+        ListView_SetItemText(g_catList, idx, 4, (LPWSTR)(std::to_wstring(it.sizeMb) + L" МБ").c_str());
+        ListView_SetItemText(g_catList, idx, 5, (LPWSTR)it.mode.c_str());
+    }
+}
+static bool catSelectItem(int idx) {
+    if (idx < 0 || idx >= (int)g_catData.items.size()) { g_catSel = -1; return false; }
+    g_catSel = idx;
+    auto& it = g_catData.items[idx];
+    bool direct = (it.mode == L"direct" && !it.url.empty());
+    if (g_catBtnDownload) {
+        SetWindowTextW(g_catBtnDownload, direct ? L"Скачать и установить" : L"Открыть страницу");
+        EnableWindow(g_catBtnDownload, !g_catDownloading);
+    }
+    if (g_catBtnOpen) EnableWindow(g_catBtnOpen, !g_catDownloading);
+    catUpdateDetails();
+    return true;
+}
 static std::atomic<bool> g_catCancel{false};
 
 static void catalogLoadCache() {
@@ -8644,72 +8706,266 @@ static void catalogStartRefresh() {
 }
 static void catalogOnRefreshDone(bool ok) {
     if (g_catStatus) SetWindowTextW(g_catStatus, ok ? L"Каталог обновлён" : L"Офлайн: используется кэш");
+    if (CatalogLoadCache(g_catData)) catPopulate();
 }
 static void catalogOnThemeChanged() {
     if (g_catDlg && IsWindow(g_catDlg)) {
         applyDwmDarkMode(g_catDlg, g.darkTheme);
+        if (g_catList) { ListView_SetBkColor(g_catList, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD); ListView_SetTextBkColor(g_catList, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD); ListView_SetTextColor(g_catList, g.darkTheme ? RGB(230,230,235) : RGB(42,33,19)); }
+        if (g_catProgress) { SendMessageW(g_catProgress, PBM_SETBARCOLOR, 0, RGB(226,116,30)); SendMessageW(g_catProgress, PBM_SETBKCOLOR, 0, g.darkTheme ? RGB(45,45,52) : RGB(240,232,214)); }
         InvalidateRect(g_catDlg, nullptr, TRUE);
     }
 }
+static void catStartInstall(const CatalogItem& it) {
+    if (g_catDownloading) return;
+    if (!(it.mode == L"direct" && !it.url.empty())) {
+        std::wstring target = !it.url.empty() ? it.url : it.sourceUrl;
+        if (!target.empty()) ShellExecuteW(g_catDlg, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (g_catStatus) SetWindowTextW(g_catStatus, L"Открыта страница. Перетащите скачанный архив в окно лаунчера.");
+        return;
+    }
+    g_catCancel.store(false);
+    catSetDownloading(true);
+    if (g_catStatus) SetWindowTextW(g_catStatus, L"Загрузка…");
+    std::wstring destDir = catInstallDir();
+    CatalogItem item = it;
+    HWND dlg = g_catDlg;
+    std::thread([item, destDir, dlg]() {
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+        std::wstring ext;
+        {
+            size_t dot = item.url.find_last_of(L'.');
+            if (dot != std::wstring::npos) ext = item.url.substr(dot);
+            size_t q = ext.find_first_of(L"?#");
+            if (q != std::wstring::npos) ext = ext.substr(0, q);
+        }
+        std::wstring dlPath = std::wstring(tmp) + L"kds_catalog_" + item.id + ext;
+        DeleteFileW(dlPath.c_str());
+        std::wstring err;
+        bool ok = CatalogDownload(item.url, dlPath, g_catCancel, [dlg](const DownloadProgress& p) {
+            if (!dlg || !IsWindow(dlg)) return;
+            int pct = (p.total > 0) ? (int)((p.downloaded * 100) / p.total) : 0;
+            PostMessageW(dlg, WM_APP + 220, (WPARAM)pct, 0);
+            wchar_t sb[256];
+            swprintf_s(sb, L"%.1f / %.1f МБ, %.1f МБ/с", p.downloaded / 1048576.0, p.total > 0 ? p.total / 1048576.0 : 0.0, p.speedBps / 1048576.0);
+            std::wstring* s = new std::wstring(sb);
+            PostMessageW(dlg, WM_APP + 221, 0, (LPARAM)s);
+        }, err);
+        if (!ok) {
+            if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 0, 0);
+            return;
+        }
+        if (!item.sha256.empty()) {
+            bool v = CatalogVerifySha256(dlPath, item.sha256, err);
+            if (!v) { DeleteFileW(dlPath.c_str()); if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 0, 0); return; }
+        }
+        ensureDir(destDir);
+        UnpackResult ur = UNPACK_OK;
+        std::wstring lowerUrl = item.url; std::transform(lowerUrl.begin(), lowerUrl.end(), lowerUrl.begin(), ::towlower);
+        if (lowerUrl.size() >= 4 && lowerUrl.substr(lowerUrl.size() - 4) == L".zip") ur = CatalogUnpackZip(dlPath, destDir, err);
+        else ur = CatalogUnpackTar(dlPath, destDir, err);
+        if (ur != UNPACK_OK) { if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 0, 0); return; }
+        if (item.type == L"full") {
+            std::wstring exe = CatalogFindGameExe(destDir);
+            if (!exe.empty()) {
+                std::wstring root = parentDir(exe);
+                bool dup = false;
+                for (auto& p : g.profiles) if (lower(p.dir) == lower(root)) { dup = true; break; }
+                if (!dup) {
+                    Profile np; np.name = item.name; np.dir = root; np.exeRel = baseName(exe); np.part = item.part;
+                    g.profiles.push_back(np);
+                    g.activeProfile = (int)g.profiles.size() - 1;
+                }
+            }
+        }
+        DeleteFileW(dlPath.c_str());
+        if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 1, 0);
+    }).detach();
+}
+
 static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         g_catList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
-            SC(10), SC(70), SC(700), SC(260), hwnd, (HMENU)2001, GetModuleHandleW(nullptr), nullptr);
-        ListView_SetExtendedListViewStyle(g_catList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-        // columns
+            SC(10), SC(70), SC(720), SC(250), hwnd, (HMENU)2001, GetModuleHandleW(nullptr), nullptr);
+        ListView_SetExtendedListViewStyle(g_catList, LVS_EX_FULLROWSELECT);
         LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH;
         const wchar_t* names[] = { L"Название", L"Часть", L"Тип", L"Автор", L"Размер", L"Способ" };
         int widths[] = { 220, 60, 70, 140, 80, 100 };
         for (int i = 0; i < 6; i++) { col.pszText = (LPWSTR)names[i]; col.cx = SC(widths[i]); ListView_InsertColumn(g_catList, i, &col); }
         g_catSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE, SC(10), SC(10), SC(260), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
-        g_catFilter = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, SC(280), SC(10), SC(140), SC(120), hwnd, (HMENU)2003, GetModuleHandleW(nullptr), nullptr);
+        g_catFilter = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_OWNERDRAWVARIABLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL, SC(280), SC(10), SC(140), SC(120), hwnd, (HMENU)2003, GetModuleHandleW(nullptr), nullptr);
         const wchar_t* filters[] = { L"Все", L"КДС 1", L"КДС 2", L".bnd" };
         for (auto f : filters) SendMessageW(g_catFilter, CB_ADDSTRING, 0, (LPARAM)f);
         SendMessageW(g_catFilter, CB_SETCURSEL, 0, 0);
-        mkButton(hwnd, L"Обновить", SC(430), SC(10), SC(100), SC(26), 2004);
-        g_catDesc = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL, SC(10), SC(340), SC(700), SC(90), hwnd, (HMENU)2005, GetModuleHandleW(nullptr), nullptr);
-        g_catInstallDir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"Mods\\", WS_CHILD | WS_VISIBLE, SC(10), SC(440), SC(560), SC(26), hwnd, (HMENU)2006, GetModuleHandleW(nullptr), nullptr);
-        mkButton(hwnd, L"Изменить…", SC(580), SC(440), SC(130), SC(26), 2007);
-        g_catProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, SC(10), SC(475), SC(700), SC(18), hwnd, (HMENU)2008, GetModuleHandleW(nullptr), nullptr);
+        g_catBtnRefresh = mkButton(hwnd, L"Обновить", SC(430), SC(10), SC(100), SC(26), 2004);
+        g_catDesc = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL, SC(10), SC(330), SC(720), SC(80), hwnd, (HMENU)2005, GetModuleHandleW(nullptr), nullptr);
+        g_catInstallDir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"Mods\\", WS_CHILD | WS_VISIBLE, SC(10), SC(420), SC(570), SC(26), hwnd, (HMENU)2006, GetModuleHandleW(nullptr), nullptr);
+        g_catBtnBrowse = mkButton(hwnd, L"Изменить…", SC(590), SC(420), SC(140), SC(26), 2007);
+        g_catProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, SC(10), SC(455), SC(720), SC(18), hwnd, (HMENU)2008, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_catProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-        g_catStatus = CreateWindowExW(0, L"STATIC", L"Готово", WS_CHILD | WS_VISIBLE, SC(10), SC(498), SC(700), SC(20), hwnd, (HMENU)2009, GetModuleHandleW(nullptr), nullptr);
-        mkButton(hwnd, L"Скачать и установить", SC(10), SC(525), SC(170), SC(30), 2010);
-        mkButton(hwnd, L"Открыть страницу", SC(190), SC(525), SC(150), SC(30), 2011);
-        mkButton(hwnd, L"Отмена", SC(350), SC(525), SC(100), SC(30), 2012);
-        mkButton(hwnd, L"Закрыть", SC(460), SC(525), SC(100), SC(30), 2013);
+        g_catStatus = CreateWindowExW(0, L"STATIC", L"Готово", WS_CHILD | WS_VISIBLE, SC(10), SC(478), SC(720), SC(20), hwnd, (HMENU)2009, GetModuleHandleW(nullptr), nullptr);
+        g_catBtnDownload = mkButton(hwnd, L"Скачать и установить", SC(10), SC(505), SC(170), SC(30), 2010);
+        g_catBtnOpen = mkButton(hwnd, L"Открыть страницу", SC(190), SC(505), SC(150), SC(30), 2011);
+        g_catBtnCancel = mkButton(hwnd, L"Отмена", SC(350), SC(505), SC(100), SC(30), 2012);
+        g_catBtnClose = mkButton(hwnd, L"Закрыть", SC(460), SC(505), SC(100), SC(30), 2013);
+        g_catBtnSource = mkButton(hwnd, L"Источник", SC(570), SC(505), SC(100), SC(30), 2014);
+        catSetDownloading(false);
         applyDwmDarkMode(hwnd, g.darkTheme);
-        // load cache
+        if (g_catProgress) { SetWindowTheme(g_catProgress, L"", L""); SendMessageW(g_catProgress, PBM_SETBARCOLOR, 0, g.darkTheme ? RGB(226,116,30) : RGB(226,116,30)); SendMessageW(g_catProgress, PBM_SETBKCOLOR, 0, g.darkTheme ? RGB(45,45,52) : RGB(240,232,214)); }
+        if (g_catList) { ListView_SetBkColor(g_catList, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD); ListView_SetTextBkColor(g_catList, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD); ListView_SetTextColor(g_catList, g.darkTheme ? RGB(230,230,235) : RGB(42,33,19)); }
         CatalogLoadCache(g_catData);
-        // populate
-        for (auto& it : g_catData.items) {
-            LVITEMW lvi{}; lvi.mask = LVIF_TEXT; lvi.iItem = ListView_GetItemCount(g_catList);
-            lvi.pszText = (LPWSTR)it.name.c_str();
-            int idx = ListView_InsertItem(g_catList, &lvi);
-            ListView_SetItemText(g_catList, idx, 1, (LPWSTR)std::to_wstring(it.part).c_str());
-            ListView_SetItemText(g_catList, idx, 2, (LPWSTR)it.type.c_str());
-            ListView_SetItemText(g_catList, idx, 3, (LPWSTR)it.author.c_str());
-            ListView_SetItemText(g_catList, idx, 4, (LPWSTR)(std::to_wstring(it.sizeMb) + L" МБ").c_str());
-            ListView_SetItemText(g_catList, idx, 5, (LPWSTR)it.mode.c_str());
+        catPopulate();
+        return 0;
+    }
+    case WM_APP + 220: {
+        if (g_catProgress) SendMessageW(g_catProgress, PBM_SETPOS, wp, 0);
+        return 0;
+    }
+    case WM_APP + 221: {
+        std::wstring* s = (std::wstring*)lp;
+        if (s) { if (g_catStatus) SetWindowTextW(g_catStatus, s->c_str()); delete s; }
+        return 0;
+    }
+    case WM_APP_CATALOG_DOWNLOAD_DONE: {
+        catSetDownloading(false);
+        if (wp) {
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Установлено");
+            saveData();
+            if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catUpdateDetails();
+            MessageBoxW(hwnd, L"Готово! Сборка установлена и добавлена в профили.", L"Каталог", MB_OK | MB_ICONINFORMATION);
+        } else {
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Ошибка загрузки/установки");
+            MessageBoxW(hwnd, L"Не удалось скачать или установить. Проверьте соединение и повторите.", L"Каталог", MB_OK | MB_ICONWARNING);
         }
         return 0;
     }
     case WM_COMMAND: {
-        int id = LOWORD(wp);
-        if (id == 2004) { // refresh
+        int id = LOWORD(wp), code = HIWORD(wp);
+        if (id == 2002 && code == EN_CHANGE) { catPopulate(); return 0; }
+        if (id == 2003 && code == CBN_SELCHANGE) { catPopulate(); return 0; }
+        if (id == 2004) {
             CatalogStartRefresh([](bool ok) {
                 if (g_catDlg && IsWindow(g_catDlg)) PostMessageW(g_catDlg, WM_APP_CATALOG_REFRESH_DONE, ok ? 1 : 0, 0);
             });
+        } else if (id == 2007) {
+            BROWSEINFOW bi{}; bi.hwndOwner = hwnd; bi.lpszTitle = L"Папка установки";
+            PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+            if (pidl) {
+                wchar_t path[MAX_PATH]; if (SHGetPathFromIDListW(pidl, path)) SetWindowTextW(g_catInstallDir, path);
+                CoTaskMemFree(pidl);
+            }
+        } else if (id == 2010) {
+            if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catStartInstall(g_catData.items[g_catSel]);
+        } else if (id == 2011) {
+            if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) {
+                auto& it = g_catData.items[g_catSel];
+                std::wstring target = !it.sourceUrl.empty() ? it.sourceUrl : it.url;
+                if (!target.empty()) ShellExecuteW(hwnd, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        } else if (id == 2014) {
+            if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) {
+                auto& it = g_catData.items[g_catSel];
+                if (!it.sourceUrl.empty()) ShellExecuteW(hwnd, L"open", it.sourceUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
         } else if (id == 2013) {
-            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if (id == 2012) {
             g_catCancel.store(true);
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Отмена…");
         }
         return 0;
     }
+    case WM_NOTIFY: {
+        NMHDR* nm = (NMHDR*)lp;
+        if (nm->hwndFrom == g_catList && nm->code == NM_CUSTOMDRAW) {
+            NMLVCUSTOMDRAW* lvc = (NMLVCUSTOMDRAW*)lp;
+            HDC hdc = lvc->nmcd.hdc;
+            bool dark = g.darkTheme;
+            if (lvc->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (lvc->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                bool sel = (lvc->nmcd.uItemState & CDIS_SELECTED) != 0;
+                if (sel) {
+                    lvc->clrTextBk = dark ? RGB(70,50,20) : RGB(255,230,180);
+                    lvc->clrText = dark ? RGB(240,240,245) : RGB(42,33,19);
+                } else {
+                    lvc->clrTextBk = dark ? COL_DARK_CARD : COL_LIGHT_CARD;
+                    lvc->clrText = dark ? RGB(230,230,235) : RGB(42,33,19);
+                }
+                return CDRF_NEWFONT;
+            }
+            return CDRF_DODEFAULT;
+        }
+        if (nm->hwndFrom == g_catList && nm->code == LVN_ITEMCHANGED) {
+            NMLISTVIEW* nv = (NMLISTVIEW*)lp;
+            if ((nv->uChanged & LVIF_STATE) && (nv->uNewState & LVIS_SELECTED)) {
+                // map visible row to item index by name
+                wchar_t buf[512] = {};
+                ListView_GetItemText(g_catList, nv->iItem, 0, buf, 512);
+                for (int i = 0; i < (int)g_catData.items.size(); i++) {
+                    if (g_catData.items[i].name == buf) { catSelectItem(i); break; }
+                }
+            }
+        }
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.darkTheme ? COL_DARK_TEXT : RGB(42,33,19));
+        SetBkColor(dc, themeBgColor());
+        return (LRESULT)(g.darkTheme ? g_brushDark : g_brushLight);
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.darkTheme ? COL_DARK_TEXT : RGB(42,33,19));
+        SetBkColor(dc, g.darkTheme ? COL_DARK_EDIT : RGB(255,248,232));
+        return (LRESULT)(g.darkTheme ? g_brushDarkEdit : g_brushLight);
+    }
+    case WM_MEASUREITEM: {
+        LPMEASUREITEMSTRUCT lpMIS = (LPMEASUREITEMSTRUCT)lp;
+        if (lpMIS->CtlID == 2003) { lpMIS->itemHeight = SC(26); return TRUE; }
+        break;
+    }
+    case WM_DRAWITEM: {
+        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+        if (dis->CtlID != 2003 || !dis->hDC) break;
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
+        bool sel = (dis->itemState & ODS_SELECTED) != 0;
+        bool dark = g.darkTheme;
+        HBRUSH bg = CreateSolidBrush(sel ? (dark ? RGB(70,50,20) : RGB(255,230,180)) : (dark ? COL_DARK_CARD : COL_LIGHT_CARD));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        wchar_t text[256] = {};
+        if (dis->itemID >= 0) SendMessageW(dis->hwndItem, LB_GETTEXT, dis->itemID, (LPARAM)text);
+        else { lstrcpynW(text, L"Все", 256); }
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, sel ? (dark ? RGB(240,240,245) : RGB(42,33,19)) : (dark ? RGB(200,200,205) : RGB(96,78,52)));
+        HFONT f = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
+        HGDIOBJ oF = f ? SelectObject(hdc, f) : nullptr;
+        RECT trc = rc; trc.left += SC(8); trc.right -= SC(24);
+        DrawTextW(hdc, text, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (oF) SelectObject(hdc, oF);
+        // треугольная стрелка Polygon
+        int cx = rc.right - SC(12), cy = (rc.top + rc.bottom) / 2;
+        COLORREF ar = sel ? (dark ? RGB(240,240,245) : RGB(42,33,19)) : (dark ? RGB(150,150,155) : RGB(110,95,70));
+        POINT tri[3] = { {cx - SC(4), cy - SC(3)}, {cx + SC(4), cy - SC(3)}, {cx, cy + SC(3)} };
+        HBRUSH ab = CreateSolidBrush(ar);
+        HPEN np = (HPEN)GetStockObject(NULL_PEN);
+        HGDIOBJ ob = SelectObject(hdc, ab), op = SelectObject(hdc, np);
+        Polygon(hdc, tri, 3);
+        SelectObject(hdc, op); SelectObject(hdc, ob);
+        DeleteObject(ab);
+        return TRUE;
+    }
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)wp; RECT rc; GetClientRect(hwnd, &rc);
+        HBRUSH b = CreateSolidBrush(themeBgColor()); FillRect(dc, &rc, b); DeleteObject(b);
+        return 1;
+    }
     case WM_CLOSE: {
         if (g_catDownloading) {
-            int r = MessageBoxW(hwnd, L"Идёт загрузка. Отменить?", L"Каталог", MB_YESNO);
+            int r = MessageBoxW(hwnd, L"Идёт загрузка. Отменить и закрыть?", L"Каталог", MB_YESNO);
             if (r != IDYES) return 0;
             g_catCancel.store(true);
         }
@@ -8734,14 +8990,16 @@ static void openCatalogWindow() {
         RegisterClassExW(&wc); reg = true;
     }
     RECT rc{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
-    int w = SC(720), h = SC(570);
+    int w = SC(760), h = SC(580);
     int x = rc.left + (rc.right - rc.left - w) / 2;
     int y = rc.top + (rc.bottom - rc.top - h) / 2;
+    if (x < rc.left) x = rc.left; if (y < rc.top) y = rc.top;
     g_catDlg = CreateWindowExW(0, L"KDSCatalog", L"Каталог сборок и модов", WS_OVERLAPPEDWINDOW,
         x, y, w, h, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (g_catDlg) { ShowWindow(g_catDlg, SW_SHOW); UpdateWindow(g_catDlg); }
 }
 
+#ifndef NO_WINMAIN
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     bool benchMode = (wcsstr(lpCmdLine, L"--bench-startup") != nullptr);
     g_benchActive = benchMode;
@@ -9033,3 +9291,4 @@ benchMark(L"overlay create + hotkeys");
     if (SUCCEEDED(comHr)) CoUninitialize();
     return (int)msg.wParam;
 }
+#endif

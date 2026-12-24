@@ -4,6 +4,14 @@
 #include <vector>
 #include <atomic>
 #include <functional>
+#include <cstdint>
+
+// ZIP entry — определение тут, реализация в main.cpp (чтобы catalog.cpp мог пользоваться встроенным движком).
+struct ZipEntryInfo { std::string name; uint16_t method = 0; uint32_t compSize = 0, uncompSize = 0; size_t dataOff = 0; };
+extern bool parseZipEntries(const std::string& bytes, std::vector<ZipEntryInfo>& out);
+extern bool extractZipEntryData(const std::string& bytes, const ZipEntryInfo& e, std::string& outData);
+extern bool safeZipRelPath(const std::string& name, std::wstring& outRel);
+extern int extractZipAllTo(const std::wstring& zipPath, const std::wstring& destDir);
 
 struct CatalogItem {
     std::wstring id;

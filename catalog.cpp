@@ -377,56 +377,37 @@ bool CatalogVerifySha256(const std::wstring& path, const std::wstring& expected,
     return true;
 }
 
-// ---------- Unpack zip with zip-slip protection ----------
-// Reuse: we don't have parseZipEntries here (in main.cpp). Implement minimal unzip via tar? For zip, use system? 
-// We'll implement a simple check + delegate: if tar.exe available, tar can extract zip too. Use tar for all archives.
+// ---------- Unpack zip with zip-slip protection (in-house engine, not tar.exe) ----------
+UnpackResult CatalogUnpackZip(const std::wstring& zipPath, const std::wstring& destDir, std::wstring& err) {
+    // 1) Читаем архив и проверяем ВСЕ имена записей на Zip Slip ПЕРЕД извлечением.
+    std::ifstream f(zipPath, std::ios::binary);
+    if (!f) { err = L"не удалось открыть архив"; return UNPACK_UNKNOWN; }
+    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+
+    if (bytes.size() < 4 || bytes[0] != 'P' || bytes[1] != 'K') { err = L"не ZIP-архив"; return UNPACK_UNKNOWN; }
+
+    std::vector<ZipEntryInfo> entries;
+    if (!parseZipEntries(bytes, entries)) { err = L"не удалось прочитать перечень записей ZIP"; return UNPACK_UNKNOWN; }
+
+    for (auto& e : entries) {
+        std::wstring rel;
+        if (!safeZipRelPath(e.name, rel)) {
+            err = L"Zip Slip: запрещённый путь в архиве (" + std::wstring(e.name.begin(), e.name.end()) + L")";
+            return UNPACK_ZIPSLIP;
+        }
+    }
+
+    // 2) Всё безопасно — извлекаем встроенным движком (он внутри себя снова применяет safeZipRelPath).
+    CreateDirectoryW(destDir.c_str(), nullptr);
+    int n = extractZipAllTo(zipPath, destDir);
+    if (n <= 0) { err = L"не удалось извлечь записи"; return UNPACK_UNKNOWN; }
+    return UNPACK_OK;
+}
+
 static bool hasTar() {
     wchar_t sys[32768] = {}; GetSystemDirectoryW(sys, 32768);
     std::wstring tar = std::wstring(sys) + L"\\tar.exe";
     return GetFileAttributesW(tar.c_str()) != INVALID_FILE_ATTRIBUTES;
-}
-
-UnpackResult CatalogUnpackZip(const std::wstring& zipPath, const std::wstring& destDir, std::wstring& err) {
-    // Validate zip-slip by scanning central directory manually is complex; rely on tar which handles paths.
-    // But requirement: reject .. and absolute. We do a pre-scan of zip entries using minimal parser.
-    std::ifstream f(zipPath, std::ios::binary);
-    if (!f) { err = L"open zip"; return UNPACK_UNKNOWN; }
-    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    // scan for local file headers
-    size_t pos = 0;
-    while (pos + 30 <= bytes.size()) {
-        if ((unsigned char)bytes[pos] == 0x50 && (unsigned char)bytes[pos+1] == 0x4B &&
-            (unsigned char)bytes[pos+2] == 0x03 && (unsigned char)bytes[pos+3] == 0x04) {
-            unsigned int nlen = (unsigned char)bytes[pos+26] | ((unsigned char)bytes[pos+27] << 8);
-            if (pos + 30 + nlen <= bytes.size()) {
-                std::string name(bytes.data() + pos + 30, nlen);
-                // normalize
-                std::string s = name;
-                for (auto& c : s) if (c == '\\') c = '/';
-                if (s.empty()) { pos++; continue; }
-                if (s[0] == '/' ) { err = L"Zip slip: absolute path"; return UNPACK_ZIPSLIP; }
-                if (s.find(':') != std::string::npos) { err = L"Zip slip: drive letter"; return UNPACK_ZIPSLIP; }
-                // check .. components
-                std::istringstream iss(s);
-                std::string comp;
-                // split by /
-                size_t start = 0;
-                while (true) {
-                    size_t slash = s.find('/', start);
-                    std::string part = (slash == std::string::npos) ? s.substr(start) : s.substr(start, slash - start);
-                    if (part == "..") { err = L"Zip slip: .."; return UNPACK_ZIPSLIP; }
-                    if (slash == std::string::npos) break;
-                    start = slash + 1;
-                }
-                pos += 30 + nlen;
-                continue;
-            }
-        }
-        pos++;
-    }
-    // extract via tar if available, else fail with tar missing
-    if (!hasTar()) { err = L"tar.exe not found"; return UNPACK_TAR_MISSING; }
-    return CatalogUnpackTar(zipPath, destDir, err);
 }
 
 UnpackResult CatalogUnpackTar(const std::wstring& archivePath, const std::wstring& destDir, std::wstring& err) {
