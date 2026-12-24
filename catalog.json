@@ -1,1 +1,103 @@
-
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "nfh-good-tricks",
+      "name": "Удачные пакости",
+      "part": 1,
+      "type": "full",
+      "author": "kolan4ic",
+      "version": "1.0",
+      "size_mb": 0,
+      "description": "Модификация «Удачные пакости» для «Как достать соседа». Страница автора на Game Jolt.",
+      "url": "https://gamejolt.com/games/nfh_good_tricks/1105299",
+      "source_url": "https://gamejolt.com/games/nfh_good_tricks/1105299",
+      "mode": "external",
+      "sha256": ""
+    },
+    {
+      "id": "nfh-rottweiler-revenge",
+      "name": "Rottweiler Revenge",
+      "part": 1,
+      "type": "full",
+      "author": "kolan4ic",
+      "version": "WIP",
+      "size_mb": 0,
+      "description": "Проект от студии kolan4ic. Страница разработки и релизов на Game Jolt.",
+      "url": "https://gamejolt.com/games/Rottweiler_Revenge/1110743",
+      "source_url": "https://gamejolt.com/games/Rottweiler_Revenge/1110743",
+      "mode": "external",
+      "sha256": ""
+    },
+    {
+      "id": "nfh-robbing-neighbors",
+      "name": "Robbing Neighbors",
+      "part": 1,
+      "type": "full",
+      "author": "kolan4ic",
+      "version": "WIP",
+      "size_mb": 0,
+      "description": "Мод-проект на основе «Как достать соседа» на Game Jolt.",
+      "url": "https://gamejolt.com/games/robbing_neighbors/1118597",
+      "source_url": "https://gamejolt.com/games/robbing_neighbors/1118597",
+      "mode": "external",
+      "sha256": ""
+    },
+    {
+      "id": "nfh-on-holidays",
+      "name": "Neighbours On Holidays",
+      "part": 2,
+      "type": "full",
+      "author": "Leix01",
+      "version": "1.0",
+      "size_mb": 0,
+      "description": "Модификация по «Как достать соседа 2: Адские каникулы» от Leix01 (Game Jolt).",
+      "url": "https://gamejolt.com/games/NeighboursOnHolidays/1104534",
+      "source_url": "https://gamejolt.com/games/NeighboursOnHolidays/1104534",
+      "mode": "external",
+      "sha256": ""
+    },
+    {
+      "id": "nfh-hardcore-v2",
+      "name": "Хардкор V2",
+      "part": 1,
+      "type": "full",
+      "author": "M1SHA SKV9RCOV GAMES",
+      "version": "4.0.0",
+      "size_mb": 0,
+      "description": "Как Достать Соседа Хардкор V2 (версия 4.0.0). Официальная страница на Game Jolt.",
+      "url": "https://gamejolt.com/games/m1shaskv9covgames/1068401",
+      "source_url": "https://gamejolt.com/games/m1shaskv9covgames/1068401",
+      "mode": "external",
+      "sha256": ""
+    },
+    {
+      "id": "nfh-hardcore-y",
+      "name": "Хардкор У",
+      "part": 1,
+      "type": "full",
+      "author": "SpongerBobGames",
+      "version": "0.1.0",
+      "size_mb": 88,
+      "description": "Фанатская модификация «Как Достать Соседа: ХАРДКОР У» на Game Jolt (ок. 88 МБ).",
+      "url": "https://gamejolt.com/games/neighboursfromhellhardcorey1_2/1015257",
+      "source_url": "https://gamejolt.com/games/neighboursfromhellhardcorey1_2/1015257",
+      "mode": "external",
+      "sha256": ""
+    },
+    {
+      "id": "nfh-smg4-hardcore-reload",
+      "name": "SMG4 Mod Hardcore Reload",
+      "part": 1,
+      "type": "full",
+      "author": "GameBanana Community",
+      "version": "0.2",
+      "size_mb": 0,
+      "description": "Переосмысление хардкор-мода с новыми логотипом, меню и уровнем (GameBanana).",
+      "url": "https://gamebanana.com/mods/565234",
+      "source_url": "https://gamebanana.com/mods/565234",
+      "mode": "external",
+      "sha256": ""
+    }
+  ]
+}
