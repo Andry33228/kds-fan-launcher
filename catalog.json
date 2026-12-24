@@ -1,20 +1,4 @@
 {
-  "version": 1,
-  "items": [
-    {
-      "id": "nfh-new-year-revenge",
-      "name": "Месть в новый год!",
-      "part": 1,
-      "type": "full",
-      "author": "Evteev_vvv",
-      "version": "1.0",
-      "size_mb": 0,
-      "description": "Новогодний проработанный мод (1 уровень + обучение) от Дмитрия Евтеева. Качается напрямую с Яндекс.Диска.",
-      "url": "https://disk.yandex.ru/d/mUEQWmtOMiI7hQ",
-      "source_url": "https://t.me/Evteev1243",
-      "mode": "yandex",
-      "sha256": ""
-    },
     {
       "id": "nfh-mashup-remake",
       "name": "Mashup (Remake)",
@@ -40,34 +24,6 @@
       "description": "Модификация «Вуди возвращается: Золотое издание» с Фанон Вики. Прямая загрузка с Яндекс.Диска.",
       "url": "https://disk.yandex.ru/d/_kCY-BhszaNo2g",
       "source_url": "https://disk.yandex.ru/d/_kCY-BhszaNo2g",
-      "mode": "yandex",
-      "sha256": ""
-    },
-    {
-      "id": "nfh-woody-comes-back",
-      "name": "Вуди возвращается (Woody Comes Back)",
-      "part": 1,
-      "type": "full",
-      "author": "SML Productions",
-      "version": "1.0",
-      "size_mb": 0,
-      "description": "Классический масштабный мод «Вуди возвращается» от SML Productions. Загрузка с Яндекс.Диска.",
-      "url": "https://yadi.sk/d/GUjMIS98d5dtL",
-      "source_url": "https://yadi.sk/d/GUjMIS98d5dtL",
-      "mode": "yandex",
-      "sha256": ""
-    },
-    {
-      "id": "nfh-summer-holidays",
-      "name": "Летние каникулы",
-      "part": 1,
-      "type": "full",
-      "author": "Евгений Климов",
-      "version": "0.3",
-      "size_mb": 0,
-      "description": "Мод «Летние каникулы» (версия 0.3). Загрузка с Яндекс.Диска.",
-      "url": "https://disk.yandex.ru/d/JUh5pjjWn8OrWw",
-      "source_url": "https://disk.yandex.ru/d/JUh5pjjWn8OrWw",
       "mode": "yandex",
       "sha256": ""
     },
