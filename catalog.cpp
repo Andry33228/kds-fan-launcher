@@ -230,7 +230,7 @@ bool CatalogParseJson(const std::string& utf8, CatalogData& out, std::wstring& e
 }
 
 // ---------- HTTP ----------
-bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring& err) {
+bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring& err, bool noCache) {
     HINTERNET sess = WinHttpOpen(L"KDSFanLauncher/1.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!sess) { err = L"WinHttpOpen"; return false; }
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
@@ -241,11 +241,14 @@ bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring&
     HINTERNET conn = WinHttpConnect(sess, host, uc.nPort, 0);
     if (!conn) { err = L"Connect"; WinHttpCloseHandle(sess); return false; }
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    if (noCache) flags |= WINHTTP_FLAG_REFRESH; // обойти локальный WinHTTP-кэш и попросить свежую копию у сервера/CDN
     HINTERNET req = WinHttpOpenRequest(conn, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!req) { err = L"OpenRequest"; WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return false; }
     DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-    if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(req, nullptr)) {
+    const wchar_t* extraHeaders = noCache ? L"Cache-Control: no-cache\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
+    DWORD extraHeadersLen = noCache ? (DWORD)-1 : 0;
+    if (!WinHttpSendRequest(req, extraHeaders, extraHeadersLen, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(req, nullptr)) {
         err = L"Send/Receive"; WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return false;
     }
     DWORD status = 0, sz = sizeof(status);
@@ -362,20 +365,56 @@ bool CatalogSaveCache(const CatalogData& data) {
     return true;
 }
 
+static std::wstring addCacheBuster(const std::wstring& url) {
+    wchar_t suffix[64] = {};
+    swprintf_s(suffix, L"%ct=%llu", url.find(L'?') == std::wstring::npos ? L'?' : L'&',
+               (unsigned long long)GetTickCount64());
+    return url + suffix;
+}
+
+static bool writeCatalogCacheAtomic(const std::string& utf8) {
+    std::wstring path = CatalogCachePath();
+    std::wstring tmp = path + L".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(utf8.data(), (std::streamsize)utf8.size());
+        f.flush();
+        if (!f.good()) { f.close(); DeleteFileW(tmp.c_str()); return false; }
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        BOOL ok = CopyFileW(tmp.c_str(), path.c_str(), FALSE);
+        DeleteFileW(tmp.c_str());
+        return ok != FALSE;
+    }
+    return true;
+}
+
 void CatalogStartRefresh(std::function<void(bool, const std::wstring&)> onDone) {
     std::thread([onDone]() {
         std::wstring body, err;
         std::wstring url = L"https://raw.githubusercontent.com/Andry33228/kds-fan-launcher/main/catalog.json";
         wchar_t envUrl[2048] = {};
         if (GetEnvironmentVariableW(L"KDS_CATALOG_URL", envUrl, 2048) > 0 && envUrl[0]) url = envUrl;
-        bool ok = CatalogHttpFetch(url, body, err);
+        std::wstring requestUrl = addCacheBuster(url);
+        bool ok = CatalogHttpFetch(requestUrl, body, err, true);
         if (ok) {
             std::string utf8;
             int n = WideCharToMultiByte(CP_UTF8, 0, body.c_str(), (int)body.size(), nullptr, 0, nullptr, nullptr);
-            utf8.resize((size_t)n);
-            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, body.c_str(), (int)body.size(), utf8.data(), n, nullptr, nullptr);
-            std::ofstream f(CatalogCachePath(), std::ios::binary | std::ios::trunc);
-            f.write(utf8.data(), (std::streamsize)utf8.size());
+            if (n > 0) {
+                utf8.resize((size_t)n);
+                WideCharToMultiByte(CP_UTF8, 0, body.c_str(), (int)body.size(), utf8.data(), n, nullptr, nullptr);
+            }
+            CatalogData parsed;
+            std::wstring perr;
+            // пустой/битый ответ (или 0 записей) не должен затирать рабочий кэш
+            if (utf8.empty() || !CatalogParseJson(utf8, parsed, perr) || parsed.items.empty()) {
+                ok = false;
+                err = L"пустой или некорректный catalog.json";
+            } else if (!writeCatalogCacheAtomic(utf8)) {
+                ok = false;
+                err = L"не удалось сохранить catalog-cache.json";
+            }
         }
         if (onDone) onDone(ok, ok ? L"" : err);
     }).detach();

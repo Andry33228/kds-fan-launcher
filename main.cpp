@@ -37,6 +37,7 @@
 #include <thread>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #pragma comment(lib, "gdiplus.lib")
@@ -8602,7 +8603,20 @@ static int g_catSel = -1;
 static std::wstring g_catWorkDir;
 static HICON g_catIconBig = nullptr, g_catIconSmall = nullptr;
 
+// Автоподхват скачанного архива из «Загрузок» после «Скачать с сайта» (external)
+static constexpr UINT_PTR TIMER_CAT_DLWATCH = 0xCA71;
+struct CatDlStamp { long long size = 0; FILETIME mtime{}; };
+static bool g_catDlWatching = false;
+static std::wstring g_catDlWatchDir;
+static ULONGLONG g_catDlWatchStart = 0;
+static std::unordered_map<std::wstring, CatDlStamp> g_catDlSnap;
+static std::unordered_map<std::wstring, long long> g_catDlLastSize;
+static std::unordered_set<std::wstring> g_catDlProcessed;
+
 static void catUpdateButtons();
+static void catStopDownloadWatch(HWND timerHwnd = nullptr);
+static bool catStartDownloadWatch();
+static void catDlWatchTick(HWND hwnd);
 
 static std::wstring catInstallDir() {
     wchar_t buf[1024] = {};
@@ -8713,23 +8727,13 @@ static void catalogLoadCache() {
     if (!readAllBytes(path, bytes)) return;
     // простой парсинг: оставляем как есть — items добавляются через refresh
 }
-static void catalogFetchWorker() {
-    wstring err;
-    wstring url = L"https://raw.githubusercontent.com/Andry33228/kds-fan-launcher/main/catalog.json";
-    wchar_t envUrl[2048] = {};
-    if (GetEnvironmentVariableW(L"KDS_CATALOG_URL", envUrl, 2048) > 0 && envUrl[0]) url = envUrl;
-    wstring body;
-    bool ok = httpGetUtf8(url, body, err);
-    if (ok) {
-        // кэшируем
-        std::string utf8 = toUtf8(body);
-        writeAllBytes(exeDir() + L"\\catalog-cache.json", utf8);
-    }
-    if (g_main && IsWindow(g_main) && !g_appClosing)
-        PostMessageW(g_main, WM_APP_CATALOG_REFRESH_DONE, ok ? 1 : 0, 0);
-}
 static void catalogStartRefresh() {
-    std::thread(catalogFetchWorker).detach();
+    // Стартовая загрузка идёт через тот же CatalogStartRefresh (cache-buster + WINHTTP_FLAG_REFRESH +
+    // Cache-Control: no-cache + проверка JSON перед атомарной записью кэша).
+    CatalogStartRefresh([](bool ok, const std::wstring&) {
+        if (g_main && IsWindow(g_main) && !g_appClosing)
+            PostMessageW(g_main, WM_APP_CATALOG_REFRESH_DONE, ok ? 1 : 0, 0);
+    });
 }
 static void catalogOnRefreshDone(bool ok, const std::wstring& err) {
     bool loaded = CatalogLoadCache(g_catData);
@@ -8784,11 +8788,15 @@ static std::wstring catTempDownloadPath(const std::wstring& id) {
 }
 static void catStartInstall(const CatalogItem& it) {
     if (g_catDownloading) return;
+    catStopDownloadWatch(); // любая новая загрузка/действие сбрасывает прежнее наблюдение за «Загрузками»
     bool downloadable = ((it.mode == L"direct" || it.mode == L"yandex") && !it.url.empty());
     if (!downloadable) {
         std::wstring target = !it.url.empty() ? it.url : it.sourceUrl;
         if (!target.empty()) ShellExecuteW(g_catDlg, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        if (g_catStatus) SetWindowTextW(g_catStatus, L"Открыта страница в браузере. Скачанный архив можно перетащить в окно лаунчера (Drag & Drop).");
+        if (g_catStatus) SetWindowTextW(g_catStatus, L"Открыта страница. Ожидаю готовый архив в «Загрузках»… (или перетащите файл вручную)");
+        if (!catStartDownloadWatch()) {
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Открыта страница. Не удалось открыть папку «Загрузки» — перетащите скачанный архив вручную.");
+        }
         return;
     }
     g_catCancel.store(false);
@@ -9213,6 +9221,161 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
     checkAchievements(true);
 }
 
+// ----------------------------- автоподхват архива из «Загрузок» -----------------------------
+static std::wstring catGetDownloadsDir() {
+    wchar_t envBuf[2048] = {};
+    DWORD n = GetEnvironmentVariableW(L"KDS_DOWNLOADS_DIR", envBuf, 2048);
+    if (n > 0 && envBuf[0]) {
+        std::wstring s = envBuf;
+        while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+        return s;
+    }
+    using Fn = HRESULT(WINAPI*)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
+    HMODULE sh = GetModuleHandleW(L"shell32.dll");
+    if (!sh) sh = LoadLibraryW(L"shell32.dll");
+    if (sh) {
+        Fn fn = (Fn)GetProcAddress(sh, "SHGetKnownFolderPath");
+        if (fn) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(fn(FOLDERID_Downloads, 0, nullptr, &p)) && p) {
+                std::wstring s = p;
+                CoTaskMemFree(p);
+                if (!s.empty()) return s;
+            } else if (p) {
+                CoTaskMemFree(p);
+            }
+        }
+    }
+    wchar_t profile[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, profile)) && profile[0])
+        return std::wstring(profile) + L"\\Downloads";
+    return L"";
+}
+
+static bool catDlIsTargetFile(const std::wstring& lowName) {
+    return catEndsWith(lowName, L".zip") || catEndsWith(lowName, L".7z") ||
+           catEndsWith(lowName, L".rar") || catEndsWith(lowName, L".bnd");
+}
+
+static void catStopDownloadWatch(HWND timerHwnd) {
+    if (timerHwnd) KillTimer(timerHwnd, TIMER_CAT_DLWATCH);
+    else if (g_catDlg && IsWindow(g_catDlg)) KillTimer(g_catDlg, TIMER_CAT_DLWATCH);
+    g_catDlWatching = false;
+    g_catDlWatchDir.clear();
+    g_catDlSnap.clear();
+    g_catDlLastSize.clear();
+    g_catDlWatchStart = 0;
+}
+
+static bool catStartDownloadWatch() {
+    catStopDownloadWatch();
+    std::wstring dir = catGetDownloadsDir();
+    if (dir.empty() || !isDir(dir) || !g_catDlg || !IsWindow(g_catDlg)) return false;
+    g_catDlWatchDir = dir;
+    g_catDlSnap.clear();
+    g_catDlLastSize.clear();
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            CatDlStamp st;
+            st.size = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            st.mtime = fd.ftLastWriteTime;
+            g_catDlSnap[lower(fd.cFileName)] = st;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    g_catDlWatchStart = GetTickCount64();
+    g_catDlWatching = true;
+    SetTimer(g_catDlg, TIMER_CAT_DLWATCH, 1500, nullptr);
+    return true;
+}
+
+static void catDlWatchTick(HWND hwnd) {
+    if (!g_catDlWatching || g_catDlWatchDir.empty()) return;
+    if (GetTickCount64() - g_catDlWatchStart >= 10ULL * 60 * 1000) {
+        catStopDownloadWatch(hwnd);
+        if (g_catStatus) SetWindowTextW(g_catStatus, L"Время ожидания истекло — архив в «Загрузках» не найден. Можно перетащить файл вручную.");
+        return;
+    }
+    const std::wstring dir = g_catDlWatchDir;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::unordered_set<std::wstring> seenCandidates;
+    std::wstring readyPath;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        std::wstring lowName = lower(name);
+        if (!catDlIsTargetFile(lowName)) continue;
+        long long size = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        auto snap = g_catDlSnap.find(lowName);
+        bool isNewOrUpdated = (snap == g_catDlSnap.end()) || snap->second.size != size ||
+                              CompareFileTime(&snap->second.mtime, &fd.ftLastWriteTime) != 0;
+        if (!isNewOrUpdated) continue;
+        std::wstring full = dir + L"\\" + name;
+        std::wstring lowFull = lower(full);
+        if (g_catDlProcessed.count(lowFull)) continue;
+        seenCandidates.insert(lowName);
+        // 1) размер > 1024 байт (0-байтовые заготовки Firefox и т.п. игнорируем)
+        if (size <= 1024) { g_catDlLastSize.erase(lowName); continue; }
+        // 2) рядом нет незавершённых sidecar-файлов браузера
+        if (fileExists(full + L".part") || fileExists(full + L".crdownload") ||
+            fileExists(full + L".tmp") || fileExists(full + L".opdownload") || fileExists(full + L".download")) {
+            g_catDlLastSize.erase(lowName);
+            continue;
+        }
+        // 4) для .zip/.7z/.rar — магические байты формата
+        bool arch = catEndsWith(lowName, L".zip") || catEndsWith(lowName, L".7z") || catEndsWith(lowName, L".rar");
+        if (arch && CatalogDetectArchive(full) == ARCHIVE_UNKNOWN) {
+            g_catDlLastSize.erase(lowName);
+            continue;
+        }
+        // 3) размер стабилизировался на двух тиках подряд + файл не держит писатель
+        auto ls = g_catDlLastSize.find(lowName);
+        if (ls != g_catDlLastSize.end() && ls->second == size) {
+            HANDLE hf = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fsz{};
+                bool sameSize = GetFileSizeEx(hf, &fsz) && (long long)fsz.QuadPart == size;
+                CloseHandle(hf);
+                if (sameSize) { readyPath = full; break; }
+            }
+            g_catDlLastSize[lowName] = -1; // писатель ещё держит файл — ждём следующий цикл
+        } else {
+            g_catDlLastSize[lowName] = size;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    for (auto it = g_catDlLastSize.begin(); it != g_catDlLastSize.end();) {
+        if (!seenCandidates.count(it->first)) it = g_catDlLastSize.erase(it);
+        else ++it;
+    }
+    if (readyPath.empty()) return;
+
+    // Готов: останавливаем таймер, запоминаем файл и спрашиваем
+    catStopDownloadWatch(hwnd);
+    g_catDlProcessed.insert(lower(readyPath));
+    long long fsize = 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(readyPath.c_str(), GetFileExInfoStandard, &fad))
+        fsize = ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    std::wstring fileName = baseName(readyPath);
+    std::wstring installDir = catInstallDir();
+    wchar_t szBuf[64] = {};
+    swprintf_s(szBuf, L"%.1f МБ", fsize / 1048576.0);
+    std::wstring msg = L"Найден скачанный файл в «Загрузках»:\r\n" + fileName + L" (" + szBuf +
+                       L")\r\n\r\nУстановить сейчас в «" + installDir + L"»?";
+    if (MessageBoxW(g_catDlg ? g_catDlg : hwnd, msg.c_str(), L"KDS Catalog", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        std::vector<std::wstring> one{ readyPath };
+        handleDroppedItems(g_catDlg ? g_catDlg : hwnd, one, true); // исходный архив в «Загрузках» не удаляется
+    } else {
+        if (g_catStatus) SetWindowTextW(g_catStatus, (L"Скачанный файл «" + fileName + L"» пропущен").c_str());
+    }
+}
+
 static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -9277,7 +9440,13 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetWindowTextW(g_catStatus, (L"Загружено модов: " + std::to_wstring(g_catData.items.size())).c_str());
         }
         enableWindowDrop(hwnd);
+        g_catDlProcessed.clear();
+        g_catDlWatching = false;
         return 0;
+    }
+    case WM_TIMER: {
+        if (wp == TIMER_CAT_DLWATCH) { catDlWatchTick(hwnd); return 0; }
+        break;
     }
     case WM_DROPFILES: {
         HDROP hDrop = (HDROP)wp;
@@ -9379,6 +9548,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if (id == 2012) {
             g_catCancel.store(true);
+            catStopDownloadWatch();
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Отмена…");
         }
         return 0;
@@ -9452,6 +9622,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     }
     case WM_CLOSE: {
+        catStopDownloadWatch(hwnd);
         if (g_catDownloading) {
             int r = MessageBoxW(hwnd, L"Идёт загрузка. Отменить и закрыть?", L"Каталог", MB_YESNO);
             if (r != IDYES) return 0;
@@ -9461,6 +9632,8 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY: {
+        catStopDownloadWatch(hwnd);
+        g_catDlProcessed.clear();
         if (g_catChkTopmost && SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED) catApplyTopmost(false);
         g_catDlg = nullptr;
         g_catBtnFile = nullptr;

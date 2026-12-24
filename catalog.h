@@ -36,8 +36,8 @@ struct CatalogData {
 // JSON parsing
 bool CatalogParseJson(const std::string& utf8, CatalogData& out, std::wstring& err);
 
-// WinHTTP fetch
-bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring& err);
+// WinHTTP fetch (noCache: + WINHTTP_FLAG_REFRESH и Cache-Control: no-cache для обхода кэша/CDN)
+bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring& err, bool noCache = false);
 
 // Яндекс.Диск: публичная ссылка -> прямой href для скачивания
 bool CatalogResolveYandexUrl(const std::wstring& publicUrl, std::wstring& outHref, std::wstring& outErr);
