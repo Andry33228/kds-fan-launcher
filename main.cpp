@@ -4720,7 +4720,9 @@ BOOL CALLBACK EnumThemeProc(HWND h, LPARAM lp) {
             ListView_SetBkColor(h, RGB(255, 255, 255));
             ListView_SetTextColor(h, RGB(0, 0, 0));
             ListView_SetTextBkColor(h, RGB(255, 255, 255));
-            ListView_SetExtendedListViewStyle(h, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+            DWORD ext = LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
+            if (h == g_profList || h == g_packList) ext = LVS_EX_FULLROWSELECT; // своя сетка в listViewOnCustomDraw
+            ListView_SetExtendedListViewStyle(h, ext);
             SetWindowTheme(h, L"Explorer", nullptr);
         }
     } else if (lstrcmpW(cls, L"ComboBox") == 0) {
@@ -6207,6 +6209,8 @@ LRESULT CALLBACK ListViewDrawProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UIN
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(72, 72, 86));
         HGDIOBJ oP = SelectObject(dc, pen);
         for (int i = 0; i < count; i++) {
+            // выделенная строка уже имеет акцентную рамку (в т.ч. нижнюю линию) — не перетираем её разделителем
+            if (ListView_GetItemState(hwnd, i, LVIS_SELECTED) != 0) continue;
             if (SendMessageW(hwnd, LVM_GETITEMRECT, i, (LPARAM)&ir)) {
                 MoveToEx(dc, ir.left, ir.bottom - 1, nullptr);
                 LineTo(dc, ir.right, ir.bottom - 1);
@@ -6248,16 +6252,6 @@ static LRESULT listViewOnCustomDraw(NMLVCUSTOMDRAW* lvc) {
         HBRUSH fill = CreateSolidBrush(bg);
         FillRect(hdc, &rowRc, fill);
         DeleteObject(fill);
-        // акцентная полоска выделения (мягкая рамка вокруг строки)
-        if (selected) {
-            HPEN pen = CreatePen(PS_SOLID, 1, COL_ACCENT);
-            HGDIOBJ oP = SelectObject(hdc, pen);
-            HGDIOBJ oB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, rowRc.left, rowRc.top, rowRc.right, rowRc.bottom);
-            SelectObject(hdc, oP);
-            SelectObject(hdc, oB);
-            DeleteObject(pen);
-        }
         // тонкий горизонтальный разделитель между строками
         HPEN divPen = CreatePen(PS_SOLID, 1, dark ? RGB(64, 64, 74) : RGB(214, 198, 166));
         HGDIOBJ oDP = SelectObject(hdc, divPen);
@@ -6275,6 +6269,16 @@ static LRESULT listViewOnCustomDraw(NMLVCUSTOMDRAW* lvc) {
         for (int col = 0; col < colCount; ++col) {
             RECT hdrRc{};
             Header_GetItemRect(hdr, col, &hdrRc);
+            // светлая тема: свою вертикальную сетку рисуем сами (LVS_EX_GRIDLINES перетирал бы рамку выделения)
+            if (!dark && col < colCount - 1) {
+                HPEN vPen = CreatePen(PS_SOLID, 1, RGB(232, 224, 204));
+                HGDIOBJ oVP = SelectObject(hdc, vPen);
+                int vx = hdrRc.right - scrollX - 1;
+                MoveToEx(hdc, vx, rowRc.top, nullptr);
+                LineTo(hdc, vx, rowRc.bottom - 1);
+                SelectObject(hdc, oVP);
+                DeleteObject(vPen);
+            }
             RECT cellRc{ hdrRc.left - scrollX + SC(6), rowRc.top, hdrRc.right - scrollX - SC(6), rowRc.bottom };
             wchar_t buf[512]{};
             LVITEMW lvi{};
@@ -6288,7 +6292,28 @@ static LRESULT listViewOnCustomDraw(NMLVCUSTOMDRAW* lvc) {
             }
         }
         SelectObject(hdc, oldFont);
-        return CDRF_SKIPDEFAULT; // не полагаться на системную отрисовку (ни синего, ни пунктира)
+        // акцентная рамка выделения строго ВНУТРИ rowRc (FrameRect: left/top и right-1/bottom-1)
+        if (selected) {
+            HBRUSH accent = CreateSolidBrush(COL_ACCENT);
+            FrameRect(hdc, &rowRc, accent);
+            DeleteObject(accent);
+        }
+        // Попросим CDDS_ITEMPOSTPAINT: рамку выделения рисуем ПОСЛЕ системных gridlines/разделителей,
+        // чтобы нижняя оранжевая граница не перетиралась (важно для светлой темы с LVS_EX_GRIDLINES)
+        return CDRF_SKIPDEFAULT | CDRF_NOTIFYPOSTPAINT;
+    }
+    case CDDS_ITEMPOSTPAINT: {
+        HWND lv = lvc->nmcd.hdr.hwndFrom;
+        int item = (int)lvc->nmcd.dwItemSpec;
+        if (ListView_GetItemState(lv, item, LVIS_SELECTED) != 0) {
+            RECT rowRc{};
+            if (ListView_GetItemRect(lv, item, &rowRc, LVIR_BOUNDS)) {
+                HBRUSH accent = CreateSolidBrush(COL_ACCENT);
+                FrameRect(lvc->nmcd.hdc, &rowRc, accent);
+                DeleteObject(accent);
+            }
+        }
+        return CDRF_DODEFAULT;
     }
     }
     return CDRF_DODEFAULT;
@@ -6300,8 +6325,7 @@ HWND makeList(HWND p, int id, int x, int y, int w, int h) {
     SendMessageW(l, WM_SETFONT, (WPARAM)g_font, TRUE);
     if (HWND hdr = ListView_GetHeader(l))
         SendMessageW(hdr, WM_SETFONT, (WPARAM)g_font, TRUE); // шрифт шапки — чтобы высота комфортная
-    DWORD ext = LVS_EX_FULLROWSELECT;
-    if (!g.darkTheme) ext |= LVS_EX_GRIDLINES;
+    DWORD ext = LVS_EX_FULLROWSELECT; // сетку в светлой теме рисуем сами в listViewOnCustomDraw, чтобы рамка выделения была поверх неё
     ListView_SetExtendedListViewStyle(l, ext);
     ListView_SetBkColor(l, g.darkTheme ? COL_DARK_CARD : COL_LIGHT_CARD);
     ListView_SetTextColor(l, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
@@ -8744,24 +8768,93 @@ static void catSetDownloading(bool d) {
     g_catDownloading = d;
     catUpdateButtons();
 }
+// Регистронезависимое сравнение кириллицы/латиницы через Win32 CharLowerBuffW (не towlower)
+static std::wstring catLowerW(const std::wstring& s) {
+    std::wstring r = s;
+    if (!r.empty()) CharLowerBuffW(&r[0], (DWORD)r.size());
+    return r;
+}
 static void catPopulate() {
     if (!g_catList) return;
     ListView_DeleteAllItems(g_catList);
-    wchar_t sbuf[256] = {};
-    if (g_catSearch) GetWindowTextW(g_catSearch, sbuf, 256);
-    std::wstring q = sbuf;
-    std::transform(q.begin(), q.end(), q.begin(), ::towlower);
+    wchar_t sbuf[1024] = {};
+    if (g_catSearch) GetWindowTextW(g_catSearch, sbuf, 1024);
+    std::wstring q = catLowerW(sbuf);
+    // разбиваем запрос по пробелам (AND); поддерживаем «кдс 1/2» и «кдс1/2» по полю part
+    std::vector<std::wstring> tokens, needTokens;
+    for (size_t i = 0; i < q.size();) {
+        while (i < q.size() && iswspace(q[i])) i++;
+        if (i >= q.size()) break;
+        size_t j = i;
+        while (j < q.size() && !iswspace(q[j])) j++;
+        tokens.push_back(q.substr(i, j - i));
+        i = j;
+    }
+    int partReq = 0;
+    for (size_t k = 0; k < tokens.size(); k++) {
+        const std::wstring& t = tokens[k];
+        if (t == L"кдс1") { partReq = 1; continue; }
+        if (t == L"кдс2") { partReq = 2; continue; }
+        if (t == L"кдс" && k + 1 < tokens.size() && (tokens[k + 1] == L"1" || tokens[k + 1] == L"2")) {
+            partReq = (tokens[k + 1] == L"2") ? 2 : 1;
+            k++;
+            continue;
+        }
+        needTokens.push_back(t);
+    }
+    std::wstring qFull;
+    for (size_t k = 0; k < needTokens.size(); k++) {
+        if (k) qFull += L" ";
+        qFull += needTokens[k];
+    }
     int filt = g_catFilter ? (int)SendMessageW(g_catFilter, CB_GETCURSEL, 0, 0) : 0;
+    struct CatMatch { int idx; int rank; };
+    std::vector<CatMatch> matched;
     for (int i = 0; i < (int)g_catData.items.size(); ++i) {
         auto& it = g_catData.items[i];
         if (filt == 1 && it.part != 1) continue;
         if (filt == 2 && it.part != 2) continue;
         if (filt == 3 && it.type != L"bnd") continue;
-        if (!q.empty()) {
-            std::wstring hay = it.name + L" " + it.author + L" " + it.description;
-            std::transform(hay.begin(), hay.end(), hay.begin(), ::towlower);
-            if (hay.find(q) == std::wstring::npos) continue;
+        if (partReq && it.part != partReq) continue;
+        int rank = 0;
+        if (!needTokens.empty()) {
+            std::wstring lname = catLowerW(it.name);
+            std::wstring lauth = catLowerW(it.author);
+            std::wstring lid = catLowerW(it.id);
+            std::wstring ldesc = catLowerW(it.description);
+            std::wstring ldescId = lauth + L" " + lid;
+            bool ok = true;
+            for (auto& tok : needTokens) {
+                if (lname.find(tok) == std::wstring::npos && lauth.find(tok) == std::wstring::npos &&
+                    lid.find(tok) == std::wstring::npos && ldesc.find(tok) == std::wstring::npos) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            // 1) точное/префиксное в name; 2) подстрока в name; 3) author/id; 4) только description
+            bool allName = true, allAuthorId = true;
+            for (auto& tok : needTokens) {
+                if (lname.find(tok) == std::wstring::npos) allName = false;
+                if (ldescId.find(tok) == std::wstring::npos) allAuthorId = false;
+            }
+            if (allName) {
+                rank = 2;
+                if (lname == qFull || lname.rfind(qFull, 0) == 0) rank = 1;
+            } else if (allAuthorId) {
+                rank = 3;
+            } else {
+                rank = 4;
+            }
         }
+        matched.push_back({ i, rank });
+    }
+    if (!needTokens.empty()) {
+        std::stable_sort(matched.begin(), matched.end(), [](const CatMatch& a, const CatMatch& b) { return a.rank < b.rank; });
+    }
+    for (auto& m : matched) {
+        int i = m.idx;
+        auto& it = g_catData.items[i];
         std::wstring partStr = (it.part == 2) ? L"КДС 2" : (it.part == 1 ? L"КДС 1" : L"—");
         std::wstring sizeStr = (it.sizeMb > 0) ? (std::to_wstring(it.sizeMb) + L" МБ") : L"—";
         LVITEMW lvi{}; lvi.mask = LVIF_TEXT | LVIF_PARAM;
@@ -9487,6 +9580,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_catSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, SC(10), SC(10), SC(240), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
         if (g_catSearch) {
             SendMessageW(g_catSearch, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(g_catSearch, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(SC(6), SC(6)));
             SetWindowSubclass(g_catSearch, CatEditSubclassProc, 0xE201, 0);
             SetWindowTheme(g_catSearch, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
@@ -9500,16 +9594,21 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_catBtnFile = mkButton(hwnd, L"Из файла…", 512, 10, 98, 26, 2015);
         g_catChkTopmost = mk(hwnd, L"BUTTON", L"Поверх окон", 618, 10, 112, 24, 2016,
                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-        if (g_catChkTopmost) SendMessageW(g_catChkTopmost, BM_SETCHECK, BST_UNCHECKED, 0);
+        if (g_catChkTopmost) {
+            bool topDef = iniGetInt(L"Settings", L"CatalogTopmost", 1) != 0;
+            SendMessageW(g_catChkTopmost, BM_SETCHECK, topDef ? BST_CHECKED : BST_UNCHECKED, 0);
+        }
         g_catDesc = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL, SC(10), SC(330), SC(720), SC(80), hwnd, (HMENU)2005, GetModuleHandleW(nullptr), nullptr);
         if (g_catDesc) {
             SendMessageW(g_catDesc, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(g_catDesc, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(SC(6), SC(6)));
             SetWindowSubclass(g_catDesc, CatEditSubclassProc, 0xE202, 0);
             SetWindowTheme(g_catDesc, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
         g_catInstallDir = CreateWindowExW(0, L"EDIT", L"Mods\\", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, SC(10), SC(420), SC(570), SC(26), hwnd, (HMENU)2006, GetModuleHandleW(nullptr), nullptr);
         if (g_catInstallDir) {
             SendMessageW(g_catInstallDir, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(g_catInstallDir, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(SC(6), SC(6)));
             SetWindowSubclass(g_catInstallDir, CatEditSubclassProc, 0xE203, 0);
             SetWindowTheme(g_catInstallDir, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
@@ -9538,6 +9637,13 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_catDlProcessed.clear();
         g_catDlWatching = false;
         return 0;
+    }
+    case WM_SYSCOMMAND: {
+        if ((wp & 0xFFF0) == SC_MINIMIZE) {
+            if (g_main && IsWindow(g_main)) ShowWindow(g_main, SW_MINIMIZE);
+            return 0;
+        }
+        break;
     }
     case WM_TIMER: {
         if (wp == TIMER_CAT_DLWATCH) { catDlWatchTick(hwnd); return 0; }
@@ -9632,6 +9738,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == 2016) {
             bool on = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED;
             catApplyTopmost(on);
+            iniSetInt(L"Settings", L"CatalogTopmost", on ? 1 : 0);
         } else if (id == 2010) {
             if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catStartInstall(g_catData.items[g_catSel]);
         } else if (id == 2014) {
@@ -9729,7 +9836,9 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY: {
         catStopDownloadWatch(hwnd);
         g_catDlProcessed.clear();
-        if (g_catChkTopmost && SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED) catApplyTopmost(false);
+        // при закрытии каталога всегда снимаем topmost с главного окна
+        if (g_main && IsWindow(g_main))
+            SetWindowPos(g_main, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         g_catDlg = nullptr;
         g_catBtnFile = nullptr;
         g_catChkTopmost = nullptr;
@@ -9759,7 +9868,9 @@ static void openCatalogWindow() {
     int x = rc.left + (rc.right - rc.left - w) / 2;
     int y = rc.top + (rc.bottom - rc.top - h) / 2;
     if (x < rc.left) x = rc.left; if (y < rc.top) y = rc.top;
-    g_catDlg = CreateWindowExW(0, L"KDSCatalog", L"Каталог сборок и модов", WS_OVERLAPPEDWINDOW,
+    // фиксированный размер: без WS_MAXIMIZEBOX и без WS_THICKFRAME (только свернуть/закрыть)
+    DWORD catStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    g_catDlg = CreateWindowExW(0, L"KDSCatalog", L"Каталог сборок и модов", catStyle,
         x, y, w, h, g_main, nullptr, hInst, nullptr);
     if (g_catDlg) {
         g_catIconBig = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
@@ -9767,6 +9878,7 @@ static void openCatalogWindow() {
         if (g_catIconBig) SendMessageW(g_catDlg, WM_SETICON, ICON_BIG, (LPARAM)g_catIconBig);
         if (g_catIconSmall) SendMessageW(g_catDlg, WM_SETICON, ICON_SMALL, (LPARAM)g_catIconSmall);
         ShowWindow(g_catDlg, SW_SHOW); UpdateWindow(g_catDlg);
+        if (g_catChkTopmost && SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED) catApplyTopmost(true);
     }
 }
 
