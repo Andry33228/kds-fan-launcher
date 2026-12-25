@@ -6063,6 +6063,15 @@ void refreshAllLists() {
     discordRequestUpdate();
     checkAchievements(true); // если игра не запущена — покажет попап сразу (во время игры — только в PendingAch)
 }
+// Выделить профиль в g_profList и прокрутить к нему (после установки/обновления из каталога или Drag & Drop)
+static void selectProfileRow(int idx) {
+    if (!g_profList || idx < 0 || idx >= (int)g.profiles.size()) return;
+    ListView_SetItemState(g_profList, idx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_EnsureVisible(g_profList, idx, FALSE);
+    updateModInfoForIndex(idx);
+    UpdateWindow(g_profList);
+}
+
 void removeProfileAt(int idx) {
     if (idx < 0 || idx >= (int)g.profiles.size()) return;
     Profile& pr = g.profiles[idx];
@@ -6418,7 +6427,8 @@ wstring browseFolder(HWND owner, const wstring& title) {
     CoTaskMemFree(pidl);
     return path;
 }
-bool addProfileFromDir(const wstring& dir) {
+static wstring normPath(const wstring& p);
+bool addProfileFromDir(const wstring& dir, int* outIdx = nullptr, bool* outExisted = nullptr) {
     wstring root, rel = findExeRel(dir, &root);
     if (rel.empty()) {
         MessageBoxW(g_main, (L"В папке не нашёл game.exe (или другой exe игры):\r\n" + dir +
@@ -6427,14 +6437,26 @@ bool addProfileFromDir(const wstring& dir) {
                     L"Сборка не найдена", MB_OK | MB_ICONWARNING);
         return false;
     }
-    for (auto& pr : g.profiles) if (lower(pr.dir) == lower(root)) { g.activeProfile = (int)(&pr - &g.profiles[0]); saveData(); return true; }
+    // строгое совпадение нормализованных путей (без префиксов/подстрок)
+    for (size_t i = 0; i < g.profiles.size(); ++i) {
+        if (normPath(g.profiles[i].dir) == normPath(root)) {
+            g.activeProfile = (int)i;
+            saveData();
+            if (outIdx) *outIdx = (int)i;
+            if (outExisted) *outExisted = true;
+            return true;
+        }
+    }
     wstring name = baseName(root);
     if (name.empty()) name = L"Сборка КДС";
     Profile np{name, root, rel, RES_AUTO, 1};
     np.part = detectPart(np);
     g.profiles.push_back(np);
-    g.activeProfile = (int)g.profiles.size() - 1;
+    int idx = (int)g.profiles.size() - 1;
+    g.activeProfile = idx;
     saveData();
+    if (outIdx) *outIdx = idx;
+    if (outExisted) *outExisted = false;
     return true;
 }
 
@@ -6442,6 +6464,7 @@ bool addProfileFromDir(const wstring& dir) {
 // Нормализуем путь: уберём завершающий слэш, приведём к нижнему регистру.
 static wstring normPath(const wstring& p) {
     wstring r = p;
+    for (auto& c : r) if (c == L'/') c = L'\\';
     while (!r.empty() && (r.back() == L'\\' || r.back() == L'/')) r.pop_back();
     return lower(r);
 }
@@ -8903,6 +8926,18 @@ static bool catSelectItem(int idx) {
     return true;
 }
 static std::atomic<bool> g_catCancel{false};
+static std::atomic<int> g_catPendingProfileSel{-1};
+static std::wstring catSafeItemId(const std::wstring& id) {
+    std::wstring r;
+    for (wchar_t c : id) {
+        if (iswalnum(c) || c == L'-' || c == L'_' || c == L'.') r += c;
+        else r += L'_';
+    }
+    while (!r.empty() && (r.front() == L'.' || r.front() == L' ')) r.erase(r.begin());
+    if (r.empty()) r = L"item";
+    if (r.size() > 80) r.resize(80);
+    return r;
+}
 
 static void catalogLoadCache() {
     wstring path = exeDir() + L"\\catalog-cache.json";
@@ -8983,6 +9018,7 @@ static void catStartInstall(const CatalogItem& it) {
         return;
     }
     g_catCancel.store(false);
+    g_catPendingProfileSel.store(-1);
     catSetDownloading(true);
     if (g_catProgress) SendMessageW(g_catProgress, PBM_SETPOS, 0, 0);
     if (g_catStatus) SetWindowTextW(g_catStatus, it.mode == L"yandex" ? L"Получение ссылки Яндекс.Диска…" : L"Загрузка…");
@@ -9044,9 +9080,13 @@ static void catStartInstall(const CatalogItem& it) {
             return;
         }
         bool isFull = (item.type == L"full");
-        ensureDir(destDir);
-        UnpackResult ur = (ak == ARCHIVE_ZIP) ? CatalogUnpackZip(dlPath, destDir, err)
-                                              : CatalogUnpackTar(dlPath, destDir, err);
+        // Для full-сборок из каталога — отдельная папка Mods\<sanitized_id>, чтобы разные издания
+        // с одинаковой корневой папкой внутри архива никогда не перезатирали друг друга.
+        std::wstring unpackDir = destDir;
+        if (isFull) unpackDir = destDir + L"\\" + catSafeItemId(item.id);
+        ensureDir(unpackDir);
+        UnpackResult ur = (ak == ARCHIVE_ZIP) ? CatalogUnpackZip(dlPath, unpackDir, err)
+                                              : CatalogUnpackTar(dlPath, unpackDir, err);
         if (ur == UNPACK_TAR_MISSING || ur == UNPACK_TAR_FAILED) {
             if (dlg && IsWindow(dlg)) PostMessageW(dlg, WM_APP_CATALOG_DOWNLOAD_DONE, 3, (LPARAM)new std::wstring(dlPath));
             return;
@@ -9057,29 +9097,38 @@ static void catStartInstall(const CatalogItem& it) {
             return;
         }
         if (isFull) {
-            std::wstring exe = CatalogFindGameExe(destDir);
+            std::wstring exe = CatalogFindGameExe(unpackDir);
             if (exe.empty()) {
                 DeleteFileW(dlPath.c_str());
-                postMsg(0, L"Архив распакован в «" + destDir + L"», но в нём не найден game.exe / bin\\game.exe.");
+                postMsg(0, L"Архив распакован в «" + unpackDir + L"», но в нём не найден game.exe / bin\\game.exe.");
                 return;
             }
             std::wstring exeDir = parentDir(exe);
             std::wstring root, exeRel;
             if (lower(baseName(exeDir)) == L"bin") { root = parentDir(exeDir); exeRel = L"bin\\" + baseName(exe); }
             else { root = exeDir; exeRel = baseName(exe); }
-            bool dup = false;
-            for (auto& p : g.profiles) if (lower(p.dir) == lower(root)) { dup = true; break; }
+            int dupIdx = -1;
+            for (int pi = 0; pi < (int)g.profiles.size(); ++pi)
+                if (normPath(g.profiles[pi].dir) == normPath(root)) { dupIdx = pi; break; }
+            bool dup = (dupIdx >= 0);
+            std::wstring dispName = item.name;
             if (!dup) {
                 Profile np; np.name = item.name; np.dir = root; np.exeRel = exeRel; np.part = item.part;
                 g.profiles.push_back(np);
-                g.activeProfile = (int)g.profiles.size() - 1;
+                dupIdx = (int)g.profiles.size() - 1;
+                g.activeProfile = dupIdx;
+            } else {
+                dispName = g.profiles[dupIdx].name;
+                g.profiles[dupIdx].exeRel = exeRel;
             }
+            g_catPendingProfileSel.store(dupIdx);
             DeleteFileW(dlPath.c_str());
-            postMsg(1, dup ? L"Сборка уже была в профилях — файлы обновлены." : L"Готово! Сборка установлена и добавлена в профили.");
+            postMsg(1, dup ? (L"Сборка «" + dispName + L"» уже была в списке — файлы обновлены (" + root + L").")
+                           : (L"Готово! Сборка «" + dispName + L"» установлена и добавлена в профили."));
             return;
         }
         DeleteFileW(dlPath.c_str());
-        postMsg(1, L"Готово! Архив распакован в «" + destDir + L"».");
+        postMsg(1, L"Готово! Архив распакован в «" + unpackDir + L"».");
     }).detach();
 }
 
@@ -9233,17 +9282,24 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
     if (paths.empty()) return;
     g_achHoldPopup = true;
     int addedProfiles = 0, updatedProfiles = 0, failed = 0;
+    int lastProfileIdx = -1;
     std::vector<std::wstring> packFolders;
     std::vector<std::wstring> failMessages;
+    std::vector<std::wstring> profileMsgs;
     std::wstring lastStatus;
 
     for (const auto& pth : paths) {
         if (isDir(pth)) {
-            bool existed = false;
-            for (auto& pr : g.profiles) if (lower(pr.dir) == lower(pth)) { existed = true; break; }
-            if (addProfileFromDir(pth)) {
+            int pidx = -1; bool existed = false;
+            if (addProfileFromDir(pth, &pidx, &existed)) {
                 if (existed) updatedProfiles++; else addedProfiles++;
-                lastStatus = existed ? L"Сборка уже в профилях" : (L"Сборка добавлена: " + baseName(pth));
+                lastProfileIdx = pidx;
+                const Profile& pr = g.profiles[pidx];
+                std::wstring pm = existed
+                    ? (L"Сборка «" + pr.name + L"» уже была в списке — файлы обновлены (" + pr.dir + L").")
+                    : (L"Готово! Сборка «" + pr.name + L"» установлена и добавлена в профили.");
+                profileMsgs.push_back(pm);
+                lastStatus = pm;
             }
             continue;
         }
@@ -9297,41 +9353,70 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
             std::wstring rootInStaging, exeRel;
             if (lower(baseName(exeDirP)) == L"bin") { rootInStaging = parentDir(exeDirP); exeRel = L"bin\\" + baseName(exe); }
             else { rootInStaging = exeDirP; exeRel = baseName(exe); }
-            std::wstring destBase = fromCatalog ? catInstallDir() : (exeDir() + L"\\Mods");
-            ensureDir(destBase);
             std::wstring nm = baseName(pth);
             size_t dot = nm.find_last_of(L'.');
             if (dot != std::wstring::npos && dot > 0) nm = nm.substr(0, dot);
             if (nm.empty()) nm = L"mod";
+            std::wstring profileName = nm;
+            std::wstring destBase;
+            if (fromCatalog) {
+                // изоляция по id выбранного элемента каталога: подпапка Mods\<sanitized_id>
+                std::wstring itemId = nm;
+                if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) {
+                    const CatalogItem& selIt = g_catData.items[g_catSel];
+                    if (!selIt.id.empty()) itemId = selIt.id;
+                    if (!selIt.name.empty()) profileName = selIt.name;
+                }
+                destBase = catInstallDir() + L"\\" + catSafeItemId(itemId);
+            } else {
+                destBase = exeDir() + L"\\Mods";
+            }
+            ensureDir(destBase);
             std::wstring destRoot;
             if (lower(rootInStaging) == lower(staging)) {
-                destRoot = destBase + L"\\" + nm;
-                ensureDir(destRoot);
-                copyDirContents(staging, destRoot);
+                if (fromCatalog) {
+                    // корень архива = сама папка item.id (bin\game.exe кладём прямо в Mods\<id>)
+                    destRoot = destBase;
+                    copyDirContents(staging, destRoot);
+                } else {
+                    destRoot = destBase + L"\\" + nm;
+                    ensureDir(destRoot);
+                    copyDirContents(staging, destRoot);
+                }
             } else {
                 std::wstring rel = rootInStaging.substr(staging.size());
                 while (!rel.empty() && (rel[0] == L'\\' || rel[0] == L'/')) rel.erase(rel.begin());
-                destRoot = rel.empty() ? (destBase + L"\\" + nm) : (destBase + L"\\" + rel);
+                if (fromCatalog) destRoot = rel.empty() ? destBase : (destBase + L"\\" + rel);
+                else destRoot = rel.empty() ? (destBase + L"\\" + nm) : (destBase + L"\\" + rel);
                 ensureDir(parentDir(destRoot));
                 copyDirRecursive(rootInStaging, destRoot);
             }
             deleteDirRecursive(staging);
-            bool dup = false;
-            for (auto& pr : g.profiles) if (lower(pr.dir) == lower(destRoot)) { dup = true; break; }
-            if (!dup) {
+            int dupIdx = -1;
+            for (int pi = 0; pi < (int)g.profiles.size(); ++pi)
+                if (normPath(g.profiles[pi].dir) == normPath(destRoot)) { dupIdx = pi; break; }
+            if (dupIdx < 0) {
                 Profile np;
-                np.name = nm;
+                np.name = profileName;
                 np.dir = destRoot;
                 np.exeRel = exeRel;
                 np.part = 1;
                 np.part = detectPart(np);
                 g.profiles.push_back(np);
-                g.activeProfile = (int)g.profiles.size() - 1;
+                dupIdx = (int)g.profiles.size() - 1;
+                g.activeProfile = dupIdx;
                 addedProfiles++;
-                lastStatus = L"Сборка установлена и добавлена в профили: " + nm;
+                lastProfileIdx = dupIdx;
+                std::wstring pm = L"Готово! Сборка «" + np.name + L"» установлена и добавлена в профили.";
+                profileMsgs.push_back(pm);
+                lastStatus = pm;
             } else {
+                g.profiles[dupIdx].exeRel = exeRel;
                 updatedProfiles++;
-                lastStatus = L"Сборка уже была в профилях — файлы обновлены: " + nm;
+                lastProfileIdx = dupIdx;
+                std::wstring pm = L"Сборка «" + g.profiles[dupIdx].name + L"» уже была в списке — файлы обновлены (" + g.profiles[dupIdx].dir + L").";
+                profileMsgs.push_back(pm);
+                lastStatus = pm;
             }
             continue;
         }
@@ -9372,6 +9457,7 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
     if (addedProfiles > 0 || updatedProfiles > 0 || !newPackIdx.empty()) {
         saveData();
         refreshAllLists();
+        if (lastProfileIdx >= 0) selectProfileRow(lastProfileIdx);
     }
     if (!newPackIdx.empty()) {
         std::vector<int> uniq = newPackIdx;
@@ -9384,9 +9470,13 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
             fillPackList();
             if (anyInstalled) { achMarkEvent(EV_MODDER); lastStatus = L".bnd-мод установлен"; }
         }
-    } else if (addedProfiles > 0) {
-        MessageBoxW(owner, (L"Добавлено сборок: " + std::to_wstring(addedProfiles)).c_str(),
-                    L"Drag & Drop", MB_OK | MB_ICONINFORMATION);
+    } else if (!profileMsgs.empty()) {
+        std::wstring msg;
+        for (size_t i = 0; i < profileMsgs.size(); i++) {
+            if (i) msg += L"\r\n";
+            msg += profileMsgs[i];
+        }
+        MessageBoxW(owner, msg.c_str(), L"Drag & Drop", MB_OK | MB_ICONINFORMATION);
     }
     if (!failMessages.empty()) {
         std::wstring msg = L"Не удалось обработать:\r\n";
@@ -9697,6 +9787,8 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             saveData();
             refreshAllLists();
             if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catUpdateDetails();
+            int selIdx = g_catPendingProfileSel.exchange(-1);
+            if (selIdx >= 0) selectProfileRow(selIdx);
             MessageBoxW(hwnd, msg.empty() ? L"Готово! Сборка установлена и добавлена в профили." : msg.c_str(), L"Каталог", MB_OK | MB_ICONINFORMATION);
         } else {
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Ошибка загрузки/установки");
