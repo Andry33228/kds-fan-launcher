@@ -43,8 +43,10 @@ bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring&
 bool CatalogResolveYandexUrl(const std::wstring& publicUrl, std::wstring& outHref, std::wstring& outErr);
 
 // Определение формата архива по магическим байтам (не по расширению URL)
-enum ArchiveKind { ARCHIVE_UNKNOWN, ARCHIVE_ZIP, ARCHIVE_7Z, ARCHIVE_RAR };
+enum ArchiveKind { ARCHIVE_UNKNOWN, ARCHIVE_ZIP, ARCHIVE_7Z, ARCHIVE_RAR, ARCHIVE_EXE };
 ArchiveKind CatalogDetectArchive(const std::wstring& path);
+// Валидный .exe: магические байты MZ (0x4D 0x5A) и размер > 64 КБ (HTML/мусор под видом .exe отклоняется)
+bool CatalogIsValidExe(const std::wstring& path);
 
 // Cache
 std::wstring CatalogCachePath();
@@ -68,6 +70,8 @@ bool CatalogVerifySha256(const std::wstring& path, const std::wstring& expected,
 enum UnpackResult { UNPACK_OK, UNPACK_ZIPSLIP, UNPACK_TAR_MISSING, UNPACK_TAR_FAILED, UNPACK_UNKNOWN };
 UnpackResult CatalogUnpackZip(const std::wstring& zipPath, const std::wstring& destDir, std::wstring& err);
 UnpackResult CatalogUnpackTar(const std::wstring& archivePath, const std::wstring& destDir, std::wstring& err);
+// Безопасный листинг tar-совместимого архива (в т.ч. SFX .exe) через tar.exe -tf (CREATE_NO_WINDOW, без запуска .exe)
+bool CatalogTarList(const std::wstring& archivePath, std::vector<std::wstring>& entries, std::wstring& err);
 
 // find game root
 std::wstring CatalogFindGameExe(const std::wstring& root);

@@ -335,8 +335,10 @@ bool CatalogResolveYandexUrl(const std::wstring& publicUrl, std::wstring& outHre
 
 // ---------- Определение формата архива по магическим байтам ----------
 ArchiveKind CatalogDetectArchive(const std::wstring& path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return ARCHIVE_UNKNOWN;
+    long long total = (long long)f.tellg();
+    f.seekg(0, std::ios::beg);
     unsigned char b[8] = {};
     f.read((char*)b, 8);
     std::streamsize n = f.gcount();
@@ -346,7 +348,14 @@ ArchiveKind CatalogDetectArchive(const std::wstring& path) {
         return ARCHIVE_7Z;
     if (n >= 6 && b[0] == 'R' && b[1] == 'a' && b[2] == 'r' && b[3] == '!' && b[4] == 0x1A && b[5] == 0x07)
         return ARCHIVE_RAR;
+    // .exe: MZ (0x4D 0x5A) и размер строго больше 64 КБ; HTML-страница с расширением .exe не пройдёт
+    if (n >= 2 && b[0] == 0x4D && b[1] == 0x5A && total > 64LL * 1024)
+        return ARCHIVE_EXE;
     return ARCHIVE_UNKNOWN;
+}
+
+bool CatalogIsValidExe(const std::wstring& path) {
+    return CatalogDetectArchive(path) == ARCHIVE_EXE;
 }
 
 // ---------- Cache ----------
@@ -545,28 +554,141 @@ UnpackResult CatalogUnpackZip(const std::wstring& zipPath, const std::wstring& d
     return UNPACK_OK;
 }
 
-static bool hasTar() {
+static bool tarExePath(std::wstring& tar) {
     wchar_t sys[32768] = {}; GetSystemDirectoryW(sys, 32768);
-    std::wstring tar = std::wstring(sys) + L"\\tar.exe";
+    tar = std::wstring(sys) + L"\\tar.exe";
     return GetFileAttributesW(tar.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-UnpackResult CatalogUnpackTar(const std::wstring& archivePath, const std::wstring& destDir, std::wstring& err) {
-    if (!hasTar()) { err = L"tar.exe not found"; return UNPACK_TAR_MISSING; }
-    CreateDirectoryW(destDir.c_str(), nullptr);
-    wchar_t sys[32768] = {}; GetSystemDirectoryW(sys, 32768);
-    std::wstring tar = std::wstring(sys) + L"\\tar.exe";
-    std::wstring cmd = L"\"" + tar + L"\" -xf \"" + archivePath + L"\" -C \"" + destDir + L"\"";
-    // use CreateProcess
-    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
-    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        err = L"CreateProcess failed"; return UNPACK_TAR_FAILED;
+// Корректное экранирование аргумента для CreateProcess (правила CommandLineToArgvW):
+// обратные слэши перед кавычкой и в конце аргумента удваиваются.
+static std::wstring quoteWinArg(const std::wstring& a) {
+    std::wstring r = L"\"";
+    for (size_t i = 0; i < a.size();) {
+        size_t bs = 0;
+        while (i < a.size() && a[i] == L'\\') { bs++; i++; }
+        if (i == a.size()) { r.append(bs * 2, L'\\'); break; }
+        if (a[i] == L'"') { r.append(bs * 2 + 1, L'\\'); r += L'"'; i++; }
+        else { r.append(bs, L'\\'); r += a[i]; i++; }
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    r += L'"';
+    return r;
+}
+
+// Запуск tar.exe со скрытой консолью (CREATE_NO_WINDOW) и перехватом stdout/stderr.
+static bool runTarCapture(const std::wstring& tar, const std::wstring& args, std::string& out, DWORD& exitCode, std::wstring& err) {
+    out.clear(); exitCode = 0;
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { err = L"CreatePipe"; return false; }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = nullptr;
+    std::wstring cmd = quoteWinArg(tar) + L" " + args;
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(tar.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        DWORD e = GetLastError();
+        err = L"не удалось запустить tar.exe (код " + std::to_wstring(e) + L")";
+        CloseHandle(rd); CloseHandle(wr);
+        return false;
+    }
+    CloseHandle(wr); wr = nullptr;
+    char buf[4096];
+    DWORD read = 0;
+    bool overflow = false;
+    while (ReadFile(rd, buf, sizeof(buf), &read, nullptr) && read > 0) {
+        out.append(buf, read);
+        if (out.size() > 16u * 1024u * 1024u) { overflow = true; break; } // защита от гигантского листинга
+    }
+    if (overflow) TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 180000);
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(rd);
+    if (overflow) { err = L"слишком большой список файлов архива"; return false; }
+    return true;
+}
+
+static std::wstring decodeTarLine(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w;
+    if (n > 0) {
+        w.resize((size_t)n);
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+        return w;
+    }
+    // не UTF-8 — пробуем OEM/ANSI, чтобы корректно проверить опасные пути
+    n = MultiByteToWideChar(CP_OEMCP, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n > 0) {
+        w.resize((size_t)n);
+        MultiByteToWideChar(CP_OEMCP, 0, s.data(), (int)s.size(), &w[0], n);
+        return w;
+    }
+    w.assign(s.begin(), s.end());
+    return w;
+}
+
+// Проверка имени записи tar на Zip Slip: без абсолютных путей, дисков/ADS (':') и компонентов '..'.
+static bool isSafeTarEntryName(const std::wstring& raw) {
+    std::wstring name = raw;
+    while (!name.empty() && (name.back() == L'\r' || name.back() == L'\n')) name.pop_back();
+    if (name.empty()) return false;
+    if (name[0] == L'/' || name[0] == L'\\') return false;
+    if (name.find(L':') != std::wstring::npos) return false; // диск C:, ADS, UNC-потоки
+    size_t i = 0;
+    while (i < name.size()) {
+        size_t j = i;
+        while (j < name.size() && name[j] != L'/' && name[j] != L'\\') j++;
+        if (name.substr(i, j - i) == L"..") return false;
+        i = (j < name.size()) ? j + 1 : j;
+    }
+    return true;
+}
+
+bool CatalogTarList(const std::wstring& archivePath, std::vector<std::wstring>& entries, std::wstring& err) {
+    entries.clear();
+    std::wstring tar;
+    if (!tarExePath(tar)) { err = L"tar.exe not found"; return false; }
+    std::string out; DWORD code = 0;
+    if (!runTarCapture(tar, L"-tf " + quoteWinArg(archivePath), out, code, err)) return false;
+    if (code != 0) { err = L"tar -tf exit " + std::to_wstring(code); return false; }
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t nl = out.find('\n', pos);
+        if (nl == std::string::npos) nl = out.size();
+        std::string line = out.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty()) continue;
+        entries.push_back(decodeTarLine(line));
+    }
+    if (entries.empty()) { err = L"tar -tf: список файлов пуст"; return false; }
+    return true;
+}
+
+UnpackResult CatalogUnpackTar(const std::wstring& archivePath, const std::wstring& destDir, std::wstring& err) {
+    std::wstring tar;
+    if (!tarExePath(tar)) { err = L"tar.exe not found"; return UNPACK_TAR_MISSING; }
+    // 1) Сначала листинг и проверка ВСЕХ имён на Zip Slip (до любой распаковки).
+    std::vector<std::wstring> entries;
+    std::wstring lerr;
+    if (!CatalogTarList(archivePath, entries, lerr)) { err = lerr; return UNPACK_TAR_FAILED; }
+    for (auto& e : entries) {
+        if (!isSafeTarEntryName(e)) {
+            err = L"Zip Slip: запрещённый путь в архиве (" + e + L")";
+            return UNPACK_ZIPSLIP;
+        }
+    }
+    // 2) Всё безопасно — распаковываем в destDir.
+    CreateDirectoryW(destDir.c_str(), nullptr);
+    std::string out; DWORD code = 0; std::wstring rerr;
+    if (!runTarCapture(tar, L"-xf " + quoteWinArg(archivePath) + L" -C " + quoteWinArg(destDir), out, code, rerr)) {
+        err = rerr;
+        return UNPACK_TAR_FAILED;
+    }
     if (code != 0) { err = L"tar exit " + std::to_wstring(code); return UNPACK_TAR_FAILED; }
     return UNPACK_OK;
 }

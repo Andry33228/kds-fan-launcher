@@ -10,6 +10,7 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <ole2.h>
 #include <shellapi.h>
 #include <knownfolders.h>
 #include <tlhelp32.h>
@@ -74,12 +75,12 @@ constexpr int ID_PACKLIST = 1151, ID_PACK_ADD = 1152, ID_PACK_INSTALL = 1153, ID
 constexpr int ID_ACHLIST = 1250, ID_ACHSUMMARY = 1251;
 constexpr int ID_SET_PATH = 1501, ID_SET_BROWSE = 1502, ID_SET_EXPORT = 1504, ID_SET_RESET = 1505, ID_SET_DARK = 1506,
               ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508, ID_SET_AUTO_UPDATE = 1510, ID_CHECK_UPDATE = 1511,
-              ID_SET_DEVELOPER = 1512, ID_SET_SNOW = 1513;
+              ID_SET_DEVELOPER = 1512, ID_SET_SNOW = 1513, ID_SET_MAIN_TOPMOST = 1515, ID_SET_BETA_UPDATES = 1516;
 constexpr int ID_GO_FULL = 1600, ID_GO_BACKBUFFER = 1601, ID_GO_FPS = 1602, ID_GO_TIMELIMIT = 1603,
               ID_GO_AUTOSCROLL = 1604, ID_GO_CURSORS = 1605, ID_GO_APPLY = 1606, ID_GO_MUSIC = 1610,
               ID_GO_MASTER = 1611, ID_GO_BITDEPTH = 1612;
 constexpr int ID_PROF_ISOLATE = 1106, ID_PROF_SAVEFOLDER = 1107, ID_PROF_FIND = 1111;
-constexpr int ID_CATALOG_OPEN = 1112;
+constexpr int ID_CATALOG_OPEN = 1112, ID_MODS_FILE = 1113;
 constexpr int ID_GO_LOGLOGIC = 1613, ID_GO_LOGPAINT = 1614, ID_GO_LOGSOUND = 1615, ID_GO_OPENLOG = 1616, ID_GO_KILL = 1617;
 constexpr int ID_OPT_SPEEDRUN = 1025;
 constexpr UINT_PTR TIMER_ID = 42, TIMER_SNOW = 43;
@@ -150,6 +151,8 @@ struct Data {
     bool highDpi = false;
     bool soundsEnabled = true;
     bool autoUpdateCheck = true;
+    bool checkBetaUpdates = false;
+    bool mainTopmost = false;
     bool developerMode = false;
     vector<Profile> profiles;
     int activeProfile = 0;
@@ -181,6 +184,7 @@ bool g_ovBtnHoverPlayPause = false, g_ovBtnHoverFinish = false, g_ovBtnHoverRese
 bool g_ovBtnPressedPlayPause = false, g_ovBtnPressedFinish = false, g_ovBtnPressedReset = false, g_ovBtnPressedMenu = false;
 HWND g_mutSpeedCombo = nullptr, g_mutAngryCombo = nullptr, g_mutApplyBtn = nullptr, g_mutRollbackBtn = nullptr;
 HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr, g_chkDeveloper = nullptr, g_chkSnow = nullptr;
+HWND g_chkMainTopmost = nullptr, g_chkBetaUpdates = nullptr;
 HWND g_verLabel = nullptr; // «Версия x.y.z» в правом нижнем углу вкладки «Настройки»
 bool g_srRunning = false, g_srPaused = false;
 ULONGLONG g_srStartTick = 0, g_srAccumMs = 0;
@@ -208,6 +212,8 @@ wstring g_srChallengeProfileDir;    // папка сборки, на котор�
 HICON g_gameIcon = nullptr;
 // forward declarations
 static HWND g_catDlg = nullptr;
+static HWND g_catOwner = nullptr;            // скрытый владелец каталога: не связывает topmost каталога с g_main
+static bool g_catMinimizedWithMain = false;  // каталог был свёрнут вместе с главным окном — развернуть при восстановлении
 void speedrunPbLoad();
 void speedrunPbShowDialog(HWND owner);
 static void catalogOnThemeChanged();
@@ -569,7 +575,12 @@ static void DrawSnowflakes() {
 void freeBannerCache(); // forward — определение ниже, у drawBanner
 
 // ----------------------------- обновления: версии, JSON, HTTP -----------------------------
-struct SemVer { int major = 0, minor = 0, patch = 0; bool valid = false; };
+struct SemVer {
+    int major = 0, minor = 0, patch = 0;
+    int preKind = 0; // 0 = stable, 1 = alpha, 2 = beta, 3 = rc, 4 = прочий pre-release
+    int preNum = 1;  // beta = 1, beta-2 = 2, beta-3 = 3 ...
+    bool valid = false;
+};
 
 static wstring trimW(const wstring& s) {
     size_t b = s.find_first_not_of(L" \t\r\n");
@@ -578,27 +589,86 @@ static wstring trimW(const wstring& s) {
     return s.substr(b, e - b + 1);
 }
 
+static bool allDigitsW(const wstring& s) {
+    if (s.empty()) return false;
+    for (wchar_t c : s) if (c < L'0' || c > L'9') return false;
+    return true;
+}
+
 static SemVer parseSemver(const wstring& raw) {
     SemVer v;
     wstring s = trimW(raw);
+    if (s.empty()) return v;
     if (s.size() > 1 && (s[0] == L'v' || s[0] == L'V')) s = s.substr(1);
-    size_t plus = s.find(L'+'); if (plus != wstring::npos) s = s.substr(0, plus);
-    size_t dash = s.find(L'-'); if (dash != wstring::npos) s = s.substr(0, dash);
-    int nums[3] = {0, 0, 0};
-    int got = 0;
-    size_t start = 0;
-    while (got < 3) {
-        size_t dot = s.find(L'.', start);
-        wstring part = (dot == wstring::npos) ? s.substr(start) : s.substr(start, dot - start);
-        if (part.empty()) { v.valid = false; return v; }
-        for (wchar_t c : part) if (c < L'0' || c > L'9') { v.valid = false; return v; }
-        nums[got++] = (int)wcstol(part.c_str(), nullptr, 10);
-        if (dot == wstring::npos) break;
-        start = dot + 1;
+    // build metadata ( +... ) в сравнении не участвует
+    size_t plus = s.find(L'+');
+    if (plus != wstring::npos) s = s.substr(0, plus);
+    // отделяем pre-release суффикс после первого '-'
+    wstring base = s, suffix;
+    size_t dash = s.find(L'-');
+    if (dash != wstring::npos) {
+        base = s.substr(0, dash);
+        suffix = s.substr(dash + 1);
     }
-    if (got != 3) { v.valid = false; return v; }
-    v.major = nums[0]; v.minor = nums[1]; v.patch = nums[2]; v.valid = true;
+    // строго major.minor.patch (без лишних частей)
+    size_t d1 = base.find(L'.');
+    if (d1 == wstring::npos) return v;
+    size_t d2 = base.find(L'.', d1 + 1);
+    if (d2 == wstring::npos) return v;
+    if (base.find(L'.', d2 + 1) != wstring::npos) return v;
+    wstring p1 = base.substr(0, d1), p2 = base.substr(d1 + 1, d2 - d1 - 1), p3 = base.substr(d2 + 1);
+    if (!allDigitsW(p1) || !allDigitsW(p2) || !allDigitsW(p3)) return v;
+    v.major = (int)wcstol(p1.c_str(), nullptr, 10);
+    v.minor = (int)wcstol(p2.c_str(), nullptr, 10);
+    v.patch = (int)wcstol(p3.c_str(), nullptr, 10);
+    if (!suffix.empty()) {
+        wstring low = suffix;
+        for (auto& c : low) c = (wchar_t)towlower(c);
+        // разбиваем суффикс на токены по '-' и '.', напр. "beta-2", "beta.3", "rc-1"
+        vector<wstring> toks;
+        wstring cur;
+        for (wchar_t c : low) {
+            if (c == L'-' || c == L'.' || c == L'_' || c == L' ') {
+                if (!cur.empty()) { toks.push_back(cur); cur.clear(); }
+            } else cur += c;
+        }
+        if (!cur.empty()) toks.push_back(cur);
+        if (toks.empty()) return v;
+        wstring first = toks[0];
+        int kind = 4;
+        int attachedNum = 0;
+        bool hasAttachedNum = false;
+        auto matchPrefix = [&](const wchar_t* pfx, int k) -> bool {
+            size_t n = wcslen(pfx);
+            if (first.rfind(pfx, 0) != 0) return false;
+            wstring rest = first.substr(n);
+            if (rest.empty()) { kind = k; return true; }
+            if (allDigitsW(rest)) { kind = k; attachedNum = (int)wcstol(rest.c_str(), nullptr, 10); hasAttachedNum = true; return true; }
+            return false;
+        };
+        if (!matchPrefix(L"alpha", 1) && !matchPrefix(L"beta", 2) && !matchPrefix(L"rc", 3)) {
+            // alpha/beta/rc без цифры или неизвестный суффикс: ставим ранг ниже beta для чужих, чтобы не путать с stable
+            kind = 4;
+        }
+        v.preKind = kind;
+        v.preNum = 1;
+        if (hasAttachedNum) v.preNum = attachedNum;
+        else {
+            for (size_t i = 1; i < toks.size(); i++) {
+                if (allDigitsW(toks[i])) { v.preNum = (int)wcstol(toks[i].c_str(), nullptr, 10); break; }
+            }
+        }
+    }
+    v.valid = true;
     return v;
+}
+
+static bool isPrereleaseTag(const wstring& tag) {
+    wstring l = trimW(tag);
+    for (auto& c : l) c = (wchar_t)towlower(c);
+    return l.find(L"-beta") != wstring::npos || l.find(L"-alpha") != wstring::npos ||
+           l.find(L"-rc") != wstring::npos || l.find(L".beta") != wstring::npos ||
+           l.find(L".alpha") != wstring::npos || l.find(L".rc") != wstring::npos;
 }
 
 static int compareSemver(const wstring& a, const wstring& b) {
@@ -607,6 +677,11 @@ static int compareSemver(const wstring& a, const wstring& b) {
     if (x.major != y.major) return x.major < y.major ? -1 : 1;
     if (x.minor != y.minor) return x.minor < y.minor ? -1 : 1;
     if (x.patch != y.patch) return x.patch < y.patch ? -1 : 1;
+    // alpha < beta < rc < прочий pre-release < stable
+    int rx = x.preKind == 0 ? 9 : x.preKind; // stable = 9, прочий = 4
+    int ry = y.preKind == 0 ? 9 : y.preKind;
+    if (rx != ry) return rx < ry ? -1 : 1;
+    if (x.preKind != 0 && x.preNum != y.preNum) return x.preNum < y.preNum ? -1 : 1;
     return 0;
 }
 
@@ -773,7 +848,8 @@ static HINTERNET winHttpSession(DWORD timeoutMs) {
     return s;
 }
 
-static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wchar_t* method = L"GET") {
+static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wchar_t* method = L"GET",
+                                    DWORD extraFlags = 0) {
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
     wchar_t host[256] = {}, path[8192] = {};
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
@@ -783,8 +859,8 @@ static HINTERNET winHttpOpenRequest(HINTERNET sess, const wstring& url, const wc
     HINTERNET conn = WinHttpConnect(sess, host, uc.nPort, 0);
     if (!conn) return nullptr;
     // WINHTTP_FLAG_SECURE обязателен для HTTPS: без него WinHTTP шлёт открытый HTTP на 443-й порт.
-    HINTERNET req = WinHttpOpenRequest(conn, method, path, nullptr, nullptr, accept,
-                                       uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) | extraFlags;
+    HINTERNET req = WinHttpOpenRequest(conn, method, path, nullptr, nullptr, accept, flags);
     DWORD e = GetLastError();
     WinHttpCloseHandle(conn);
     if (!req) SetLastError(e);
@@ -897,40 +973,222 @@ static bool httpGetUtf8(const wstring& url, wstring& out, wstring& err) {
     return true;
 }
 
+// Atom-лента релизов GitHub (releases.atom): без квоты api.github.com.
+// GET с WINHTTP_FLAG_REFRESH, Cache-Control: no-cache, User-Agent и авто-редиректами.
+static bool httpGetAtom(const wstring& url, wstring& out, wstring& err) {
+    HINTERNET sess = winHttpSession(30000);
+    if (!sess) { err = winHttpErrorText(L"WinHttpOpen", GetLastError()); return false; }
+    HINTERNET req = winHttpOpenRequest(sess, url, L"GET", WINHTTP_FLAG_REFRESH);
+    if (!req) { err = winHttpErrorText(L"WinHttpConnect/WinHttpOpenRequest", GetLastError()); WinHttpCloseHandle(sess); return false; }
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    const wchar_t* headers = L"User-Agent: KDSFanLauncher/" KDS_APP_VERSION L"\r\n"
+                             L"Cache-Control: no-cache\r\n"
+                             L"Accept: application/atom+xml, application/xml, text/xml, */*\r\n";
+    if (!WinHttpSendRequest(req, headers, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        err = winHttpErrorText(L"WinHttpSendRequest", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    if (!WinHttpReceiveResponse(req, nullptr)) {
+        err = winHttpErrorText(L"WinHttpReceiveResponse", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    DWORD statusCode = 0;
+    DWORD dwSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                             &statusCode, &dwSize, WINHTTP_NO_HEADER_INDEX)) {
+        err = winHttpErrorText(L"WinHttpQueryHeaders", GetLastError());
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    if (statusCode != 200) {
+        err = L"HTTP " + std::to_wstring(statusCode);
+        WinHttpCloseHandle(req); WinHttpCloseHandle(sess);
+        return false;
+    }
+    std::string raw;
+    char buf[8192];
+    bool readOk = true;
+    DWORD readErr = 0;
+    for (;;) {
+        DWORD read = 0;
+        if (!WinHttpReadData(req, buf, sizeof(buf), &read)) { readOk = false; readErr = GetLastError(); break; }
+        if (read == 0) break;
+        raw.append(buf, read);
+        if (raw.size() > 8u * 1024u * 1024u) break; // защита от гигантского ответа
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(sess);
+    if (!readOk) { err = winHttpErrorText(L"WinHttpReadData", readErr); return false; }
+    if (raw.empty()) { err = L"пустой ответ releases.atom"; return false; }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen <= 0) { err = L"ошибка декодирования UTF-8"; return false; }
+    out.resize((size_t)wlen);
+    MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &out[0], wlen);
+    return true;
+}
+
+static wstring xmlUnescape(const wstring& s) {
+    wstring out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] != L'&') { out += s[i]; continue; }
+        size_t semi = s.find(L';', i + 1);
+        if (semi == wstring::npos || semi - i > 12) { out += s[i]; continue; }
+        wstring ent = s.substr(i + 1, semi - i - 1);
+        if (ent == L"amp") out += L'&';
+        else if (ent == L"lt") out += L'<';
+        else if (ent == L"gt") out += L'>';
+        else if (ent == L"quot") out += L'"';
+        else if (ent == L"apos") out += L'\'';
+        else if (!ent.empty() && ent[0] == L'#') {
+            wchar_t* endp = nullptr;
+            unsigned long cp = 0;
+            bool hex = ent.size() > 1 && (ent[1] == L'x' || ent[1] == L'X');
+            cp = hex ? wcstoul(ent.c_str() + 2, &endp, 16) : wcstoul(ent.c_str() + 1, &endp, 10);
+            bool ok = endp && *endp == 0 && cp > 0 && cp <= 0x10FFFFul;
+            if (!ok) { out += s[i]; continue; }
+            if (cp <= 0xFFFFul) out += (wchar_t)cp;
+            else {
+                unsigned long v = cp - 0x10000ul;
+                out += (wchar_t)(0xD800ul + (v >> 10));
+                out += (wchar_t)(0xDC00ul + (v & 0x3FFul));
+            }
+        } else { out += s[i]; continue; }
+        i = semi;
+    }
+    return out;
+}
+
+static wstring atomExtractTagToken(const wstring& s, size_t start) {
+    size_t end = start;
+    while (end < s.size()) {
+        wchar_t c = s[end];
+        if (c == L'"' || c == L'\'' || c == L'<' || c == L'>' || c == L'?' || c == L'#' ||
+            c == L'/' || c == L'\\' || c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'&')
+            break;
+        end++;
+    }
+    return xmlUnescape(s.substr(start, end - start));
+}
+
+// Разбирает ВСЕ <entry> ленты releases.atom, достаёт тег из href=".../releases/tag/<tag>"
+// (или из <id>), декодирует XML-сущности и выбирает самый новый тег по SemVer.
+static bool parseAtomReleases(const wstring& xml, wstring& bestTag, wstring& err) {
+    bestTag.clear();
+    size_t pos = 0;
+    int entries = 0;
+    while (true) {
+        size_t eOpen = xml.find(L"<entry", pos);
+        if (eOpen == wstring::npos) break;
+        wchar_t after = (eOpen + 6 < xml.size()) ? xml[eOpen + 6] : L'\0';
+        if (after != L'>' && after != L' ' && after != L'\t' && after != L'\r' && after != L'\n') { pos = eOpen + 6; continue; }
+        size_t bodyStart = xml.find(L'>', eOpen);
+        if (bodyStart == wstring::npos) break;
+        size_t eClose = xml.find(L"</entry>", bodyStart + 1);
+        if (eClose == wstring::npos) break;
+        wstring entry = xml.substr(bodyStart + 1, eClose - bodyStart - 1);
+        pos = eClose + 8;
+        entries++;
+        wstring tag;
+        size_t h = entry.find(L"releases/tag/");
+        if (h != wstring::npos) tag = atomExtractTagToken(entry, h + 13);
+        if (tag.empty()) {
+            size_t idO = entry.find(L"<id");
+            if (idO != wstring::npos) {
+                size_t idGT = entry.find(L'>', idO);
+                size_t idC = (idGT == wstring::npos) ? wstring::npos : entry.find(L"</id>", idGT + 1);
+                if (idGT != wstring::npos && idC != wstring::npos) {
+                    wstring id = xmlUnescape(trimW(entry.substr(idGT + 1, idC - idGT - 1)));
+                    size_t slash = id.find_last_of(L"/");
+                    tag = (slash == wstring::npos) ? id : id.substr(slash + 1);
+                    if (!tag.empty() && tag[0] == L't') {} // no-op
+                }
+            }
+        }
+        if (tag.empty()) continue;
+        if (!parseSemver(tag).valid) continue;
+        if (bestTag.empty() || compareSemver(tag, bestTag) > 0) bestTag = tag;
+    }
+    if (bestTag.empty()) {
+        err = (entries == 0) ? L"в releases.atom нет записей <entry>" : L"в releases.atom не найден тег версии";
+        return false;
+    }
+    return true;
+}
+
+static bool applyLatestLocation(UpdateInfo& info, const wstring& location) {
+    info.tag.clear();
+    size_t pos = location.find(L"/releases/tag/");
+    if (pos != wstring::npos) {
+        size_t start = pos + 14; // длина "/releases/tag/"
+        size_t end = location.find_first_of(L"/?#", start);
+        if (end == wstring::npos) end = location.size();
+        info.tag = location.substr(start, end - start);
+    }
+    if (info.tag.empty()) {
+        size_t lastSlash = location.find_last_of(L"/\\");
+        if (lastSlash != wstring::npos) info.tag = location.substr(lastSlash + 1);
+    }
+    info.releaseUrl = location;
+    info.ok = !info.tag.empty();
+    if (!info.ok) return false;
+    info.version = info.tag;
+    if (!info.version.empty() && (info.version[0] == L'v' || info.version[0] == L'V')) info.version = info.version.substr(1);
+    info.assetUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/download/" + info.tag + L"/KDSFanLauncher-portable.zip";
+    info.assetName = L"KDSFanLauncher-portable.zip";
+    info.assetKind = L"zip";
+    SemVer latest = parseSemver(info.tag), cur = parseSemver(KDS_APP_VERSION);
+    if (latest.valid && cur.valid) info.hasUpdate = compareSemver(info.tag, KDS_APP_VERSION) > 0;
+    return true;
+}
+
 static UpdateInfo checkUpdateInfo() {
     UpdateInfo info;
-    // Основной способ: HEAD на github.com/releases/latest без редиректа, читаем Location.
-    // Не depende от квоты api.github.com и не парсит JSON.
-    wstring location, headErr;
     const wstring latestUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/latest";
-    if (httpHeadLocation(latestUrl, location, headErr)) {
-        // Извлекаем тег после /releases/tag/ (поддерживаем и 1.1.0, и v1.1.0).
-        size_t pos = location.find(L"/releases/tag/");
-        if (pos != wstring::npos) {
-            size_t start = pos + 14; // длина "/releases/tag/"
-            size_t end = location.find_first_of(L"/?#", start);
-            if (end == wstring::npos) end = location.size();
-            info.tag = location.substr(start, end - start);
+
+    // Режим «Скачивать беты»: releases.atom (включая pre-release), без квоты api.github.com.
+    if (g.checkBetaUpdates) {
+        wstring atomErr;
+        wstring xml, aerr;
+        wstring atomUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases.atom?t=" +
+                          std::to_wstring((unsigned long long)GetTickCount64());
+        if (httpGetAtom(atomUrl, xml, aerr)) {
+            wstring tag, perr;
+            if (parseAtomReleases(xml, tag, perr) && !tag.empty()) {
+                info.ok = true;
+                info.tag = tag;
+                info.version = tag;
+                if (!info.version.empty() && (info.version[0] == L'v' || info.version[0] == L'V'))
+                    info.version = info.version.substr(1);
+                info.releaseUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/tag/" + tag;
+                info.assetUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/download/" + tag + L"/KDSFanLauncher-portable.zip";
+                info.assetName = L"KDSFanLauncher-portable.zip";
+                info.assetKind = L"zip";
+                SemVer latest = parseSemver(tag), cur = parseSemver(KDS_APP_VERSION);
+                if (latest.valid && cur.valid) info.hasUpdate = compareSemver(tag, KDS_APP_VERSION) > 0;
+                return info;
+            }
+            atomErr = perr.empty() ? L"не удалось разобрать releases.atom" : perr;
+        } else {
+            atomErr = aerr.empty() ? L"не удалось загрузить releases.atom" : aerr;
         }
-        if (info.tag.empty()) {
-            // Фолбэк: последняя сегмент пути
-            size_t lastSlash = location.find_last_of(L"/\\");
-            if (lastSlash != wstring::npos) info.tag = location.substr(lastSlash + 1);
-        }
-        info.releaseUrl = location;
-        info.ok = !info.tag.empty();
-        if (info.ok) {
-            info.version = info.tag;
-            if (!info.version.empty() && info.version[0] == L'v') info.version = info.version.substr(1);
-            // URL архива формируем напрямую (без JSON).
-            info.assetUrl = L"https://github.com/Andry33228/kds-fan-launcher/releases/download/" + info.tag + L"/KDSFanLauncher-portable.zip";
-            info.assetName = L"KDSFanLauncher-portable.zip";
-            info.assetKind = L"zip";
-            SemVer latest = parseSemver(info.tag), cur = parseSemver(KDS_APP_VERSION);
-            if (latest.valid && cur.valid) info.hasUpdate = compareSemver(info.tag, KDS_APP_VERSION) > 0;
-        }
+        // Фолбэк: HEAD /releases/latest (только стабильные релизы), с понятной ошибкой сети.
+        wstring location, headErr;
+        if (httpHeadLocation(latestUrl, location, headErr) && applyLatestLocation(info, location))
+            return info;
+        info.offline = true;
+        info.error = L"releases.atom: " + atomErr + L"\r\nreleases/latest: " +
+                     (headErr.empty() ? wstring(L"не удалось получить Location") : headErr);
         return info;
     }
+
+    // Основной способ: HEAD на github.com/releases/latest без редиректа, читаем Location.
+    // Не зависит от квоты api.github.com и не парсит JSON.
+    wstring location, headErr;
+    if (httpHeadLocation(latestUrl, location, headErr) && applyLatestLocation(info, location))
+        return info;
     // Запасной фолбэк: api.github.com (JSON) — только если Location не пришёл.
     wstring json, err;
     const wchar_t* apiUrl = L"https://api.github.com/repos/Andry33228/kds-fan-launcher/releases/latest";
@@ -950,7 +1208,7 @@ static UpdateInfo checkUpdateInfo() {
     info.ok = true;
     info.tag = jsonStringValue(root, L"tag_name");
     info.version = info.tag;
-    if (!info.version.empty() && info.version[0] == L'v') info.version = info.version.substr(1);
+    if (!info.version.empty() && (info.version[0] == L'v' || info.version[0] == L'V')) info.version = info.version.substr(1);
     info.releaseUrl = jsonStringValue(root, L"html_url");
     wstring body = jsonStringValue(root, L"body");
     if (body.size() > 4000) body = body.substr(0, 4000);
@@ -1064,6 +1322,7 @@ static bool isWindowsXPOrOlder() {
 
 // ----------------------------- обновления: состояние -----------------------------
 enum : UINT { WM_APP_UPDATE_DONE = WM_APP + 200, WM_APP_DOWNLOAD_DONE = WM_APP + 201,
+              WM_APP_DROP_PATHS = WM_APP + 202, WM_APP_INSTALLER_DONE = WM_APP + 203,
               WM_APP_CATALOG_REFRESH_DONE = WM_APP + 210, WM_APP_CATALOG_DOWNLOAD_DONE = WM_APP + 211 };
 
 static UpdateInfo g_pendingUpdate;
@@ -1170,6 +1429,7 @@ static void startUpdateCheck(bool manual) {
     g_updateBusy = true;
     if (g_btnCheckUpdate) { EnableWindow(g_btnCheckUpdate, FALSE); SetWindowTextW(g_btnCheckUpdate, L"Проверка…"); }
     if (g_chkAutoUpdate) EnableWindow(g_chkAutoUpdate, FALSE);
+    if (g_chkBetaUpdates) EnableWindow(g_chkBetaUpdates, FALSE);
     std::thread(updateCheckWorker, manual).detach();
 }
 
@@ -1199,6 +1459,7 @@ static void updateDoneUi() {
     g_updateBusy = false;
     if (g_btnCheckUpdate) { EnableWindow(g_btnCheckUpdate, TRUE); SetWindowTextW(g_btnCheckUpdate, L"Проверить обновления"); }
     if (g_chkAutoUpdate) EnableWindow(g_chkAutoUpdate, TRUE);
+    if (g_chkBetaUpdates) EnableWindow(g_chkBetaUpdates, TRUE);
     UpdateInfo info = g_lastUpdate;
     if (!info.ok || info.offline) {
         if (g_lastManual) {
@@ -1250,8 +1511,12 @@ INT_PTR CALLBACK UpdateDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_INITDIALOG: {
         g_updateDlg = dlg;
-        SetWindowTextW(GetDlgItem(dlg, 1001),
-                       (L"Новая версия: " + g_pendingUpdate.version + L"\r\nТекущая: " + KDS_APP_VERSION).c_str());
+        {
+            wstring head = L"Новая версия: " + g_pendingUpdate.version;
+            if (isPrereleaseTag(g_pendingUpdate.tag)) head += L" (бета / pre-release)";
+            head += L"\r\nТекущая: " + wstring(KDS_APP_VERSION);
+            SetWindowTextW(GetDlgItem(dlg, 1001), head.c_str());
+        }
         wstring desc = g_pendingUpdate.description;
         if (desc.empty()) desc = L"Описание релиза не указано.";
         SetWindowTextW(GetDlgItem(dlg, 1002), desc.c_str());
@@ -1283,6 +1548,16 @@ PROCESS_INFORMATION g_proc{};
 bool g_hasProc = false, g_playing = false;
 ULONGLONG g_startedTick = 0;
 long long g_sessionStartUnix = 0;
+
+// Topmost главного окна принадлежит только галочке «Поверх окон» (MainTopmost).
+// На время запущенной игры (g_playing/g_hasProc) окно лаунчера временно опускается,
+// чтобы не перекрывать игру; после finishSession() флаг восстанавливается.
+static void applyMainTopmost() {
+    if (!g_main || !IsWindow(g_main)) return;
+    bool on = g.mainTopmost && !g_playing && !g_hasProc;
+    SetWindowPos(g_main, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
 
 // ----------------------------- helpers -----------------------------
 wstring exeDir() {
@@ -1424,6 +1699,8 @@ void loadData() {
     g.highDpi = iniGetInt(L"Settings", L"HighDpi", 0) != 0;
     g.soundsEnabled = iniGetInt(L"Settings", L"SoundsEnabled", 1) != 0;
     g.autoUpdateCheck = iniGetInt(L"Settings", L"AutoUpdateCheck", 1) != 0;
+    g.checkBetaUpdates = iniGetInt(L"Settings", L"CheckBetaUpdates", 0) != 0;
+    g.mainTopmost = iniGetInt(L"Settings", L"MainTopmost", 0) != 0;
     g.developerMode = iniGetInt(L"Settings", L"DeveloperMode", 0) != 0;
     g_newYearSnow = iniGetInt(L"Settings", L"NewYearSnow", 0) != 0;
     // Настройки снега (с безопасным clamp при чтении)
@@ -1547,6 +1824,8 @@ void saveData() {
     iniSetInt(L"Settings", L"HighDpi", g.highDpi ? 1 : 0);
     iniSetInt(L"Settings", L"SoundsEnabled", g.soundsEnabled ? 1 : 0);
     iniSetInt(L"Settings", L"AutoUpdateCheck", g.autoUpdateCheck ? 1 : 0);
+    iniSetInt(L"Settings", L"CheckBetaUpdates", g.checkBetaUpdates ? 1 : 0);
+    iniSetInt(L"Settings", L"MainTopmost", g.mainTopmost ? 1 : 0);
     iniSetInt(L"Settings", L"DeveloperMode", g.developerMode ? 1 : 0);
     iniSetInt(L"Settings", L"NewYearSnow", g_newYearSnow ? 1 : 0);
     iniSetInt(L"Settings", L"SnowCount", g_snowCount);
@@ -4944,6 +5223,10 @@ static void achRepositionAndRaise() {
     // Сначала TOPMOST, затем NOTOPMOST: поверх g_main гарантированно, но не прибит к вершине.
     SetWindowPos(g_achDlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetWindowPos(g_achDlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    // Флаг WS_EX_TOPMOST у owned-попапа и его владельца связаны системой: NOTOPMOST у попапа снимает
+    // topmost и с g_main. Возвращаем главному окну topmost по его галочке «Поверх окон» (если включена);
+    // попап при этом остаётся над владельцем, т.к. owned-окно всегда выше своего owner.
+    applyMainTopmost();
     BringWindowToTop(g_achDlg);
     SetForegroundWindow(g_achDlg);
 }
@@ -6376,7 +6659,8 @@ void createModsPage(HWND p) {
     mkButton(p, L"Убрать из списка", 659, 140, 165, 28, ID_PROF_REMOVE);
     mkButton(p, L"Изолировать сейвы сборки…", 24, 174, 220, 28, ID_PROF_ISOLATE);
     mkButton(p, L"Открыть папку сейвов", 256, 174, 200, 28, ID_PROF_SAVEFOLDER);
-    mkButton(p, L"Скачать сборку…", 468, 174, 356, 28, ID_CATALOG_OPEN);
+    mkButton(p, L"Из файла…", 468, 174, 150, 28, ID_MODS_FILE);
+    mkButton(p, L"Скачать сборку…", 626, 174, 198, 28, ID_CATALOG_OPEN);
     g_chkProfOriginal = mk(p, L"BUTTON", L"Оригинал (участвует в случайном челлендже)", 508, 205, 316, 22, ID_PROF_ORIGINAL,
                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     g_modInfo = mkStatic(p, L"mod.json: выбери сборку в списке выше.", 24, 206, 472, 20, SS_PATHELLIPSIS);
@@ -6620,6 +6904,7 @@ void finishSession(bool terminate) {
     CloseHandle(g_proc.hProcess);
     CloseHandle(g_proc.hThread);
     g_hasProc = false; g_playing = false;
+    applyMainTopmost(); // вернуть «Поверх окон», если галочка включена
     KillTimer(g_main, TIMER_ID);
     if (g_playBtn) { SetWindowTextW(g_playBtn, L"▶  Играть"); SendMessageW(g_playBtn, WM_SETFONT, (WPARAM)g_fontBold, TRUE); }
     if (g.trackTime && dur > 0) {
@@ -6703,6 +6988,7 @@ void togglePlay() {
         return;
     }
     g_hasProc = true; g_playing = true;
+    applyMainTopmost(); // на время игры снимаем topmost с главного окна (если он был)
     g_startedTick = GetTickCount64();
     g_sessionStartUnix = (long long)time(nullptr);
     discordRequestUpdate();
@@ -7089,34 +7375,45 @@ void createSettingsPage(HWND p) {
              L"• Discord: Client ID приложения и иконка `house` в Rich Presence → Art Assets.\r\n"
              L"Фанатский проект, не аффилирован с JoWooD / THQ Nordic / HandyGames.",
              24, 331, 800, 54);
-    g_chkDark = mk(p, L"BUTTON", L"Тёмная тема оформления", 12, 394, 300, 22, ID_SET_DARK,
+    // Нижние 3 ряда: y=394, 418, 440, 458..484; правый край всех контролов — 840 (в линию с g_verLabel).
+    // Ширины подобраны с запасом под Segoe UI/MS Sans Serif на 100–150% DPI, без наложений и обрезки.
+    g_chkDark = mk(p, L"BUTTON", L"Тёмная тема оформления", 12, 394, 180, 22, ID_SET_DARK,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDark, BM_SETCHECK, g.darkTheme ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_chkSnow = mk(p, L"BUTTON", L"Новогодний снег", 650, 394, 150, 22, ID_SET_SNOW,
+    g_chkMainTopmost = mk(p, L"BUTTON", L"Поверх окон", 200, 394, 120, 22, ID_SET_MAIN_TOPMOST,
+                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    SendMessageW(g_chkMainTopmost, BM_SETCHECK, g.mainTopmost ? BST_CHECKED : BST_UNCHECKED, 0);
+    g_chkSnow = mk(p, L"BUTTON", L"Новогодний снег", 650, 394, 145, 22, ID_SET_SNOW,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkSnow, BM_SETCHECK, g_newYearSnow ? BST_CHECKED : BST_UNCHECKED, 0);
     // Компактная кнопка «...» справа от чекбокса: правый край 840 — в линию с g_verLabel
     g_btnSnowSettings = mkButton(p, L"...", 804, 394, 36, 22, ID_SET_SNOW_SETTINGS);
     EnableWindow(g_btnSnowSettings, g_newYearSnow);
-    g_chkDiscord = mk(p, L"BUTTON", L"Discord Rich Presence (статус в Дискорде)", 12, 418, 420, 22, ID_SET_DISCORD,
+    // Высота 20: ряд 418..438 стыкуется с полем Client ID (y=438) без наложения прямоугольников
+    g_chkDiscord = mk(p, L"BUTTON", L"Discord Rich Presence (статус в Дискорде)", 12, 418, 410, 20, ID_SET_DISCORD,
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDiscord, BM_SETCHECK, g.discordEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_chkSounds = mk(p, L"BUTTON", L"Звуки лаунчера", 440, 418, 200, 22, ID_SET_SOUNDS,
+    g_chkSounds = mk(p, L"BUTTON", L"Звуки лаунчера", 440, 418, 180, 20, ID_SET_SOUNDS,
                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkSounds, BM_SETCHECK, g.soundsEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_chkDeveloper = mk(p, L"BUTTON", L"Режим разработчика", 650, 418, 170, 22, ID_SET_DEVELOPER,
+    g_chkDeveloper = mk(p, L"BUTTON", L"Режим разработчика", 650, 418, 190, 20, ID_SET_DEVELOPER,
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDeveloper, BM_SETCHECK, g.developerMode ? BST_CHECKED : BST_UNCHECKED, 0);
-    mkStatic(p, L"Discord Client ID:", 12, 440, 110, 20);
-    g_discordIdEdit = mk(p, L"EDIT", g.discordClientId.c_str(), 126, 438, 300, 24, ID_SET_DISCORDID,
+    mkStatic(p, L"Discord Client ID:", 12, 440, 110, 18);
+    g_discordIdEdit = mk(p, L"EDIT", g.discordClientId.c_str(), 126, 438, 300, 23, ID_SET_DISCORDID,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL);
-    mkStatic(p, L"discord.com/developers/applications", 434, 440, 390, 20);
-    g_chkAutoUpdate = mk(p, L"BUTTON", L"Проверять обновления при запуске", 12, 462, 430, 22, ID_SET_AUTO_UPDATE,
+    // h=17: низ метки (457) на 1 px выше кнопки «Проверить обновления» (y=458) — без наложения даже при дробном DPI
+    mkStatic(p, L"discord.com/developers/applications", 434, 440, 390, 17);
+    // Нижний ряд: авто-обновления (12..272), беты (280..430), кнопка (432..612), версия (625..840).
+    g_chkAutoUpdate = mk(p, L"BUTTON", L"Проверять обновления при запуске", 12, 462, 258, 22, ID_SET_AUTO_UPDATE,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkAutoUpdate, BM_SETCHECK, g.autoUpdateCheck ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_btnCheckUpdate = mkButton(p, L"Проверить обновления", 448, 458, 260, 26, ID_CHECK_UPDATE);
+    g_chkBetaUpdates = mk(p, L"BUTTON", L"Скачивать беты", 280, 462, 148, 22, ID_SET_BETA_UPDATES,
+                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    SendMessageW(g_chkBetaUpdates, BM_SETCHECK, g.checkBetaUpdates ? BST_CHECKED : BST_UNCHECKED, 0);
+    g_btnCheckUpdate = mkButton(p, L"Проверить обновления", 432, 458, 180, 26, ID_CHECK_UPDATE);
     // Версия приложения — динамически из KDS_APP_VERSION, приглушённая, справа от кнопки обновления.
-    g_verLabel = mkStatic(p, L"Версия " KDS_APP_VERSION, 716, 462, 124, 18,
+    g_verLabel = mkStatic(p, L"Версия " KDS_APP_VERSION, 625, 462, 215, 18,
                           SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX);
 }
 
@@ -7434,7 +7731,7 @@ void drawBanner(HDC hdc, const RECT& canvas, const RECT& paint) {
     }
 }
 
-// ----------------------------- Drag & Drop: UIPI + приём на дочерних окнах -----------------------------
+// ----------------------------- Drag & Drop: COM IDropTarget + оверлей KDSDropOverlay -----------------------------
 // Разрешаем WM_DROPFILES / WM_COPYDATA / WM_COPYGLOBALDATA сквозь UIPI (запуск от админа, Проводник — medium IL)
 static void allowDropMessagesThroughUIPI(HWND h) {
     if (!h) return;
@@ -7449,34 +7746,6 @@ static void allowDropMessagesThroughUIPI(HWND h) {
     fn(h, 0x0049, MSGFLT_ALLOW, nullptr); // WM_COPYGLOBALDATA
 }
 
-// Drop прилетает окну под курсором (дочерней панели/контролу) — пересылаем в корневое окно
-static LRESULT CALLBACK DropForwardSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
-    if (msg == WM_NCDESTROY) {
-        RemoveWindowSubclass(hwnd, DropForwardSubclassProc, id);
-        return DefSubclassProc(hwnd, msg, wp, lp);
-    }
-    if (msg == WM_DROPFILES) {
-        HWND root = GetAncestor(hwnd, GA_ROOT);
-        if (root && root != hwnd && IsWindow(root))
-            return SendMessageW(root, WM_DROPFILES, wp, lp);
-    }
-    return DefSubclassProc(hwnd, msg, wp, lp);
-}
-
-static BOOL CALLBACK EnableDropChildProc(HWND h, LPARAM) {
-    DragAcceptFiles(h, TRUE);
-    allowDropMessagesThroughUIPI(h);
-    SetWindowSubclass(h, DropForwardSubclassProc, 0xD0F1, 0);
-    return TRUE;
-}
-
-static void enableWindowDrop(HWND top) {
-    if (!top) return;
-    DragAcceptFiles(top, TRUE);
-    allowDropMessagesThroughUIPI(top);
-    EnumChildWindows(top, EnableDropChildProc, 0);
-}
-
 static void collectDropPaths(HDROP hDrop, std::vector<std::wstring>& out) {
     if (!hDrop) return;
     UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
@@ -7484,6 +7753,323 @@ static void collectDropPaths(HDROP hDrop, std::vector<std::wstring>& out) {
         wchar_t path[32768] = {};
         if (DragQueryFileW(hDrop, i, path, 32768)) out.push_back(path);
     }
+}
+
+struct DropPathsMsg {
+    std::vector<std::wstring> paths;
+    bool fromCatalog = false;
+};
+
+struct InstallerWatchResult {
+    std::wstring installerName;
+    std::vector<std::wstring> newDirs;
+};
+
+// Плашка-подсказка «Отпустите сюда…»: отдельный класс KDSDropOverlay (НЕ спидран-оверлей KDSOverlay!).
+// WS_EX_TRANSPARENT обязателен: оверлей не участвует в hit-testing OLE Drag&Drop, иначе появление
+// окна под курсором вызывает DragLeave → скрытие → DragEnter → мигание.
+static HWND g_dropOverlay = nullptr;
+static HWND g_dropOverlayOwner = nullptr;
+static bool g_dropOverlayDark = false;
+static bool g_dropOverlayClassReg = false;
+
+static LRESULT CALLBACK DropOverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: return 1;
+    case WM_SIZE: {
+        int w = LOWORD(lp), h = HIWORD(lp);
+        if (w > 0 && h > 0) {
+            HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, SC(28), SC(28));
+            if (rgn) SetWindowRgn(hwnd, rgn, TRUE); // регион принадлежит системе
+        }
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (!hdc) return 0;
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        HDC mem = (w > 0 && h > 0) ? CreateCompatibleDC(hdc) : nullptr;
+        HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, w, h) : nullptr;
+        HGDIOBJ oldBmp = (mem && bmp) ? SelectObject(mem, bmp) : nullptr;
+        if (mem && bmp) {
+            bool dark = g.darkTheme;
+            // Тема-зависимая полупрозрачная карточка
+            HBRUSH card = CreateSolidBrush(dark ? RGB(34, 34, 40) : RGB(253, 247, 233));
+            FillRect(mem, &rc, card);
+            DeleteObject(card);
+            // Рамка карточки в акценте COL_ACCENT
+            HPEN pen = CreatePen(PS_SOLID, (std::max)(2, SC(2)), COL_ACCENT);
+            HGDIOBJ oldPen = SelectObject(mem, pen);
+            HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            int inset = (std::max)(2, SC(2));
+            RoundRect(mem, rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset, SC(22), SC(22));
+            // Текст по центру: крупная строка и строка форматов
+            SetBkMode(mem, TRANSPARENT);
+            HFONT f1 = CreateFontW(-SC(16), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            HFONT f2 = CreateFontW(-SC(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            RECT r1 = rc; r1.bottom = rc.top + h * 56 / 100;
+            RECT r2 = rc; r2.top = r1.bottom - SC(2);
+            HGDIOBJ of = SelectObject(mem, f1 ? f1 : g_font);
+            SetTextColor(mem, dark ? COL_DARK_TEXT : RGB(42, 33, 19));
+            DrawTextW(mem, L"Отпустите сюда, чтобы добавить сборку или мод", -1, &r1,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (f2) SelectObject(mem, f2);
+            SetTextColor(mem, dark ? RGB(174, 166, 152) : RGB(118, 98, 70));
+            DrawTextW(mem, L".zip  ·  .7z  ·  .rar  ·  .bnd  ·  .exe  ·  папка", -1, &r2,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (of) SelectObject(mem, of);
+            if (f1) DeleteObject(f1);
+            if (f2) DeleteObject(f2);
+            SelectObject(mem, oldBrush);
+            SelectObject(mem, oldPen);
+            DeleteObject(pen);
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        }
+        if (oldBmp) SelectObject(mem, oldBmp);
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool ensureDropOverlay() {
+    if (g_dropOverlay && IsWindow(g_dropOverlay)) return true;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    if (!g_dropOverlayClassReg) {
+        WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DropOverlayWndProc;
+        wc.hInstance = hi;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"KDSDropOverlay";
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+        g_dropOverlayClassReg = true;
+    }
+    g_dropOverlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                    L"KDSDropOverlay", L"", WS_POPUP | WS_CLIPSIBLINGS,
+                                    0, 0, SC(520), SC(128), nullptr, nullptr, hi, nullptr);
+    if (!g_dropOverlay) return false;
+    SetLayeredWindowAttributes(g_dropOverlay, 0, 238, LWA_ALPHA);
+    g_dropOverlayDark = g.darkTheme;
+    return true;
+}
+
+static void dropHideOverlay() {
+    if (g_dropOverlay && IsWindow(g_dropOverlay) && IsWindowVisible(g_dropOverlay))
+        ShowWindow(g_dropOverlay, SW_HIDE);
+    if (g_dropOverlayOwner) g_dropOverlayOwner = nullptr;
+}
+
+// Показ/обновление плашки строго по центру g_main или g_catDlg.
+// Повторные DragOver с тем же владельцем/прямоугольником — no-op (без SetWindowPos/перерисовки = без мерцания).
+static void dropShowOverlay(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+    if (root != g_main && root != g_catDlg) return;
+    if (!ensureDropOverlay()) return;
+    RECT orc{}; GetWindowRect(root, &orc);
+    int w = SC(520), h = SC(128);
+    int x = orc.left + ((orc.right - orc.left) - w) / 2;
+    int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+    HMONITOR mon = MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        const RECT& wa = mi.rcWork;
+        if (x + w > wa.right) x = wa.right - w;
+        if (y + h > wa.bottom) y = wa.bottom - h;
+        if (x < wa.left) x = wa.left;
+        if (y < wa.top) y = wa.top;
+    }
+    RECT want{ x, y, x + w, y + h };
+    RECT cur{}; GetWindowRect(g_dropOverlay, &cur);
+    bool visible = IsWindowVisible(g_dropOverlay) != FALSE;
+    bool sameOwner = visible && g_dropOverlayOwner == root;
+    bool sameRect = sameOwner && EqualRect(&cur, &want);
+    bool sameTheme = (g_dropOverlayDark == g.darkTheme);
+    if (sameRect && sameTheme) return; // DragOver: плашка уже на месте — не трогаем окно и не мигаем
+    g_dropOverlayOwner = root;
+    g_dropOverlayDark = g.darkTheme;
+    SetWindowPos(g_dropOverlay, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (!sameRect || !sameTheme) {
+        InvalidateRect(g_dropOverlay, nullptr, FALSE);
+        UpdateWindow(g_dropOverlay);
+    }
+}
+
+// COM IDropTarget: принимает ТОЛЬКО настоящий CF_HDROP (файлы/папки Проводника), игнорирует текст/URL браузера.
+class KDSDropTarget final : public IDropTarget {
+    LONG m_ref = 1;
+    HWND m_hwnd = nullptr;
+    IDataObject* m_pData = nullptr;
+    bool m_accept = false;
+
+    HWND DropRoot() const {
+        if (!m_hwnd || !IsWindow(m_hwnd)) return nullptr;
+        HWND root = GetAncestor(m_hwnd, GA_ROOT);
+        return root ? root : m_hwnd;
+    }
+    static bool IsHDrop(IDataObject* pdo) {
+        if (!pdo) return false;
+        FORMATETC fe{};
+        fe.cfFormat = (CLIPFORMAT)CF_HDROP;
+        fe.ptd = nullptr;
+        fe.dwAspect = DVASPECT_CONTENT;
+        fe.lindex = -1;
+        fe.tymed = TYMED_HGLOBAL;
+        return pdo->QueryGetData(&fe) == S_OK;
+    }
+    bool RootAllowed() const {
+        HWND root = DropRoot();
+        return root && (root == g_main || root == g_catDlg);
+    }
+    void ClearData() {
+        if (m_pData) { m_pData->Release(); m_pData = nullptr; }
+        m_accept = false;
+    }
+    static DWORD PickEffect(DWORD allowed) {
+        // Всегда COPY: исходный файл/архив пользователя при перетаскивании не удаляется
+        return (allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    }
+public:
+    explicit KDSDropTarget(HWND hwnd) : m_hwnd(hwnd) {}
+    ~KDSDropTarget() { ClearData(); }
+    KDSDropTarget(const KDSDropTarget&) = delete;
+    KDSDropTarget& operator=(const KDSDropTarget&) = delete;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppvObject = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pdo, DWORD, POINTL, DWORD* pdwEffect) override {
+        ClearData();
+        bool ok = RootAllowed() && IsHDrop(pdo);
+        if (ok) { pdo->AddRef(); m_pData = pdo; m_accept = true; dropShowOverlay(m_hwnd); }
+        else dropHideOverlay();
+        if (pdwEffect) *pdwEffect = ok ? PickEffect(*pdwEffect) : DROPEFFECT_NONE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* pdwEffect) override {
+        // Повторно проверяем CF_HDROP у удерживаемого IDataObject (текст/URL браузера отклоняются)
+        bool ok = m_accept && m_pData && RootAllowed() && IsHDrop(m_pData);
+        if (ok) {
+            dropShowOverlay(m_hwnd);
+            if (pdwEffect) *pdwEffect = PickEffect(*pdwEffect);
+        } else {
+            dropHideOverlay();
+            if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        dropHideOverlay();
+        ClearData();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pdo, DWORD, POINTL, DWORD* pdwEffect) override {
+        dropHideOverlay();
+        HWND root = DropRoot();
+        bool ok = m_accept && m_pData && RootAllowed() && IsHDrop(m_pData) && pdo && IsHDrop(pdo);
+        if (!ok) {
+            ClearData();
+            if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        FORMATETC fe{};
+        fe.cfFormat = (CLIPFORMAT)CF_HDROP;
+        fe.ptd = nullptr;
+        fe.dwAspect = DVASPECT_CONTENT;
+        fe.lindex = -1;
+        fe.tymed = TYMED_HGLOBAL;
+        STGMEDIUM stg{};
+        if (FAILED(m_pData->GetData(&fe, &stg))) {
+            ClearData();
+            if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        std::vector<std::wstring> paths;
+        if (stg.hGlobal && (stg.tymed & TYMED_HGLOBAL)) {
+            HDROP hd = (HDROP)GlobalLock(stg.hGlobal);
+            if (hd) {
+                collectDropPaths(hd, paths);
+                GlobalUnlock(stg.hGlobal);
+            }
+        }
+        ReleaseStgMedium(&stg);
+        ClearData();
+        if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+        if (!paths.empty() && root && IsWindow(root)) {
+            auto* batch = new DropPathsMsg{ std::move(paths), root != g_main };
+            if (!PostMessageW(root, WM_APP_DROP_PATHS, 0, (LPARAM)batch)) delete batch;
+        }
+        return S_OK;
+    }
+};
+
+static const wchar_t* kDropTargetProp = L"KDSDropTarget";
+static LRESULT CALLBACK DropTargetCleanupSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, DropTargetCleanupSubclassProc, id);
+        RevokeDragDrop(hwnd); // дочерние контролы уничтожаются без вызова disableWindowDrop
+        RemovePropW(hwnd, kDropTargetProp);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+static void dropRegisterTarget(HWND h) {
+    if (!h || !IsWindow(h)) return;
+    if (GetPropW(h, kDropTargetProp)) { allowDropMessagesThroughUIPI(h); return; }
+    auto* t = new KDSDropTarget(h);
+    HRESULT hr = RegisterDragDrop(h, t); // OLE берёт свою ссылку
+    t->Release();                         // при ошибке регистрации объект удалится здесь
+    if (SUCCEEDED(hr)) {
+        SetPropW(h, kDropTargetProp, (HANDLE)1);
+        SetWindowSubclass(h, DropTargetCleanupSubclassProc, 0xD0F3, 0);
+    }
+    allowDropMessagesThroughUIPI(h);
+}
+static BOOL CALLBACK EnableDropChildProc(HWND h, LPARAM) {
+    dropRegisterTarget(h);
+    return TRUE;
+}
+// Регистрация COM IDropTarget на окне и всех дочерних контролах (вместо DragAcceptFiles/WM_DROPFILES).
+static void enableWindowDrop(HWND top) {
+    if (!top) return;
+    dropRegisterTarget(top);
+    EnumChildWindows(top, EnableDropChildProc, 0);
+}
+static BOOL CALLBACK DisableDropChildProc(HWND h, LPARAM) {
+    if (h && IsWindow(h)) { RevokeDragDrop(h); RemovePropW(h, kDropTargetProp); }
+    return TRUE;
+}
+static void disableWindowDrop(HWND top) {
+    if (!top) return;
+    EnumChildWindows(top, DisableDropChildProc, 0);
+    if (IsWindow(top)) { RevokeDragDrop(top); RemovePropW(top, kDropTargetProp); }
+    dropHideOverlay();
 }
 
 // ----------------------------- главный WndProc -----------------------------
@@ -7496,7 +8082,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_catDlg && IsWindow(g_catDlg)) catalogOnRefreshDone(wp != 0);
         return 0;
     case WM_SIZE:
-        if (wp != SIZE_MINIMIZED) {
+        if (wp == SIZE_MINIMIZED) {
+            // Каталог больше не owned-окно главного: сворачиваем его вместе с лаунчером вручную
+            if (g_catDlg && IsWindow(g_catDlg) && IsWindowVisible(g_catDlg) && !IsIconic(g_catDlg)) {
+                g_catMinimizedWithMain = true;
+                ShowWindow(g_catDlg, SW_MINIMIZE);
+            }
+        } else {
+            if (g_catMinimizedWithMain && g_catDlg && IsWindow(g_catDlg)) {
+                g_catMinimizedWithMain = false;
+                ShowWindow(g_catDlg, SW_SHOWNOACTIVATE);
+            }
             if (g_achDlg) achRepositionAndRaise();
             else if (g_achPopupDeferred && !g_achDlg && !g_playing && !g_hasProc &&
                      !g_appClosing && !g_fcDlg && !g_pendingAch.empty() && g_achShowReady) {
@@ -7507,6 +8103,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_ACTIVATE:
         if (wp == WA_ACTIVE || wp == WA_CLICKACTIVE) {
+            // Сохраняем привычное поведение: открытый каталог остаётся поверх главного окна,
+            // кроме случая, когда главное окно topmost, а каталог — нет (тогда topmost главного главнее).
+            if (g_catDlg && IsWindow(g_catDlg) && IsWindowVisible(g_catDlg) && !IsIconic(g_catDlg)) {
+                bool mainTop = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+                bool catTop = (GetWindowLongPtrW(g_catDlg, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+                if (!(mainTop && !catTop))
+                    SetWindowPos(g_catDlg, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             if (g_achDlg) achRepositionAndRaise();
             else if (g_achPopupDeferred && !g_achDlg && !g_playing && !g_hasProc &&
                      !g_appClosing && !g_fcDlg && !g_pendingAch.empty() && g_achShowReady) {
@@ -7649,12 +8253,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_DROPFILES: {
-        HDROP hDrop = (HDROP)wp;
-        std::vector<std::wstring> paths;
-        collectDropPaths(hDrop, paths);
-        DragFinish(hDrop);
-        handleDroppedItems(hwnd, paths, false);
+    case WM_APP_DROP_PATHS: {
+        DropPathsMsg* m = (DropPathsMsg*)lp;
+        if (m) {
+            auto paths = std::move(m->paths);
+            bool fromCatalog = m->fromCatalog;
+            delete m;
+            HWND owner = (fromCatalog && g_catDlg && IsWindow(g_catDlg)) ? g_catDlg : hwnd;
+            handleDroppedItems(owner, paths, fromCatalog);
+        }
+        return 0;
+    }
+    case WM_APP_INSTALLER_DONE: {
+        InstallerWatchResult* res = (InstallerWatchResult*)lp;
+        if (res) {
+            std::wstring msg = L"Установщик «" + res->installerName + L"» завершился.\r\nНайдена новая сборка:\r\n";
+            for (auto& r : res->newDirs) msg += L"• " + r + L"\r\n";
+            msg += L"\r\nДобавить её в профили?";
+            if (MessageBoxW(hwnd, msg.c_str(), L"Установщик завершён", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                int lastIdx = -1;
+                for (auto& r : res->newDirs) {
+                    int idx = -1; bool existed = false;
+                    if (addProfileFromDir(r, &idx, &existed)) lastIdx = idx;
+                }
+                if (lastIdx >= 0) { saveData(); refreshAllLists(); selectProfileRow(lastIdx); }
+            }
+            delete res;
+        }
         return 0;
     }
     case WM_HOTKEY:
@@ -7775,6 +8400,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp), code = HIWORD(wp);
         HWND ctl = (HWND)lp;
         if (code == BN_CLICKED && id == ID_CATALOG_OPEN) { openCatalogWindow(); return 0; }
+        if (code == BN_CLICKED && id == ID_MODS_FILE) {
+            wchar_t file[MAX_PATH] = {};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFilter = L"Архивы, сборки и установщики (*.zip;*.7z;*.rar;*.bnd;*.exe)\0*.zip;*.7z;*.rar;*.bnd;*.exe\0Все файлы (*.*)\0*.*\0";
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrTitle = L"Выбрать архив, .bnd-мод или .exe (сборка/установщик)";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+            if (GetOpenFileNameW(&ofn)) {
+                std::vector<std::wstring> one{ file };
+                handleDroppedItems(hwnd, one, false);
+            }
+            return 0;
+        }
 
         if (code == CBN_DROPDOWN) {
             // список комбобокса создаётся при первом открытии — применяем тему заново
@@ -7821,6 +8462,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (code == BN_CLICKED && id == ID_SET_AUTO_UPDATE) {
             g.autoUpdateCheck = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
             saveData();
+            return 0;
+        }
+        if (code == BN_CLICKED && id == ID_SET_BETA_UPDATES) {
+            g.checkBetaUpdates = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            saveData();
+            return 0;
+        }
+        if (code == BN_CLICKED && id == ID_SET_MAIN_TOPMOST) {
+            g.mainTopmost = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            saveData();
+            applyMainTopmost(); // только g_main; каталог управляет своим topmost сам
             return 0;
         }
         if (code == BN_CLICKED && id == ID_SET_DEVELOPER) {
@@ -8555,6 +9207,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         g_appClosing = true;
+        if (g_catDlg && IsWindow(g_catDlg)) DestroyWindow(g_catDlg); // каталог не owned главного — закрываем явно
+        g_catMinimizedWithMain = false;
+        disableWindowDrop(hwnd);
+        if (g_dropOverlay && IsWindow(g_dropOverlay)) { DestroyWindow(g_dropOverlay); g_dropOverlay = nullptr; g_dropOverlayOwner = nullptr; }
         if (g_hasProc) { TerminateProcess(g_proc.hProcess, 0); g_hasProc = false; }
         KillTimer(g_main, TIMER_SNOW);
         if (g_snowDlg) { DestroyWindow(g_snowDlg); g_snowDlg = nullptr; }
@@ -8602,6 +9258,24 @@ static int runSelfTest() {
     selftestCheck(L"compare v1.2.0 < v1.10.0", compareSemver(L"v1.2.0", L"v1.10.0") < 0);
     selftestCheck(L"compare 1.0.0 == v1.0.0", compareSemver(L"1.0.0", L"v1.0.0") == 0);
     selftestCheck(L"invalid semver rejected", !parseSemver(L"1.0").valid);
+    selftestCheck(L"semver 1.0.10 > 1.0.9", compareSemver(L"1.0.10", L"1.0.9") > 0);
+    selftestCheck(L"semver 1.1.0-beta > 1.0.10", compareSemver(L"1.1.0-beta", L"1.0.10") > 0);
+    selftestCheck(L"semver 1.1.0-beta-2 > 1.1.0-beta", compareSemver(L"1.1.0-beta-2", L"1.1.0-beta") > 0);
+    selftestCheck(L"semver 1.1.0-beta-3 > 1.1.0-beta-2", compareSemver(L"1.1.0-beta-3", L"1.1.0-beta-2") > 0);
+    selftestCheck(L"semver 1.1.0 > 1.1.0-beta-3", compareSemver(L"1.1.0", L"1.1.0-beta-3") > 0);
+    selftestCheck(L"semver 1.1.0-rc-1 > 1.1.0-beta-10", compareSemver(L"1.1.0-rc-1", L"1.1.0-beta-10") > 0);
+    selftestCheck(L"semver beta.2 == beta-2", compareSemver(L"1.1.0-beta.2", L"1.1.0-beta-2") == 0);
+    {
+        wstring xml = L"<feed><entry><id>tag:github.com,2008:Repository/1/1.1.0-beta-2</id>"
+                      L"<link href=\"https://github.com/Andry33228/kds-fan-launcher/releases/tag/1.1.0-beta-2\"/></entry>"
+                      L"<entry><id>tag:github.com,2008:Repository/1/1.1.0-beta-3</id>"
+                      L"<link href=\"https://github.com/Andry33228/kds-fan-launcher/releases/tag/1.1.0-beta-3\"/></entry>"
+                      L"<entry><id>tag:github.com,2008:Repository/1/1.0.10</id>"
+                      L"<link href=\"https://github.com/Andry33228/kds-fan-launcher/releases/tag/1.0.10\"/></entry></feed>";
+        wstring tag, perr;
+        selftestCheck(L"atom parse picks newest beta semver", parseAtomReleases(xml, tag, perr) && tag == L"1.1.0-beta-3");
+        selftestCheck(L"xmlUnescape works", xmlUnescape(L"a&amp;b&#x41;&#66;") == L"a&bAB");
+    }
 
     wstring sample = L"{\"tag_name\":\"v1.2.0\",\"html_url\":\"https://example/rel\",\"body\":\"line1\\nline2 \\\"q\\\"\",\"assets\":[{\"name\":\"KDSFanLauncher-portable.zip\",\"browser_download_url\":\"https://zip\"},{\"name\":\"KDSFanLauncher-Setup-1.2.0.exe\",\"browser_download_url\":\"https://exe\"}]}";
     wstring an, au;
@@ -8694,6 +9368,20 @@ static int runSelfTest() {
         if (info.assetName.empty()) selftestLog(L"WARN: no KDSFanLauncher asset in latest release (may not exist yet)");
     } else {
         selftestLog(L"SKIP live github (offline/error): " + info.error);
+    }
+    // Живая проверка режима «Скачивать беты»: реальный releases.atom (pre-release видны).
+    {
+        bool savedBeta = g.checkBetaUpdates;
+        g.checkBetaUpdates = true;
+        UpdateInfo betaInfo = checkUpdateInfo();
+        g.checkBetaUpdates = savedBeta;
+        if (betaInfo.ok && !betaInfo.offline) {
+            selftestLog(L"LIVE releases.atom: ok tag=" + betaInfo.tag + L" hasUpdate=" + (betaInfo.hasUpdate ? L"yes" : L"no") +
+                        L" asset=" + betaInfo.assetName + L" url=" + betaInfo.assetUrl);
+            selftestCheck(L"live releases.atom tag parsed", !betaInfo.tag.empty());
+        } else {
+            selftestLog(L"SKIP live releases.atom (offline/error): " + betaInfo.error);
+        }
     }
 
     if (g_selftestFailures == 0) selftestLog(L"NO FAILURES");
@@ -9067,10 +9755,15 @@ static void catStartInstall(const CatalogItem& it) {
         ArchiveKind ak = CatalogDetectArchive(dlPath);
         if (ak == ARCHIVE_UNKNOWN) {
             DeleteFileW(dlPath.c_str());
-            postMsg(0, L"Скачанный файл не является архивом (не ZIP/7z/RAR). Возможно, ссылка устарела или вернула HTML-страницу. Файл удалён — проверьте ссылку.");
+            postMsg(0, L"Скачанный файл не является архивом или корректным .exe (ZIP/7z/RAR/EXE — MZ и размер > 64 КБ). Возможно, ссылка устарела или вернула HTML-страницу. Файл удалён — проверьте ссылку.");
             return;
         }
         if (item.type == L"bnd") {
+            if (ak == ARCHIVE_EXE) {
+                DeleteFileW(dlPath.c_str());
+                postMsg(0, L"Для .bnd-мода скачался .exe — это не архив мода. Файл удалён.");
+                return;
+            }
             std::wstring bdir = g_appDir + L"\\backups\\catalog\\" + item.id;
             ensureDir(bdir);
             std::wstring bpath = bdir + L"\\" + item.id + (ak == ARCHIVE_ZIP ? L".zip" : (ak == ARCHIVE_7Z ? L".7z" : L".rar"));
@@ -9080,6 +9773,27 @@ static void catStartInstall(const CatalogItem& it) {
             return;
         }
         bool isFull = (item.type == L"full");
+        if (ak == ARCHIVE_EXE) {
+            // .exe из каталога (mode direct/yandex, в т.ч. type installer):
+            // SFX-архив (листинг tar.exe -tf показывает файлы) распаковываем как сборку;
+            // обычный установщик — НИКОГДА не запускаем молча: сохраняем и спрашиваем на UI-потоке.
+            std::vector<std::wstring> tarEntries;
+            std::wstring tarErr;
+            bool isSfx = CatalogTarList(dlPath, tarEntries, tarErr) && !tarEntries.empty();
+            if (!isSfx) {
+                std::wstring safeId = catSafeItemId(item.id);
+                std::wstring bdir = g_appDir + L"\\backups\\catalog\\" + safeId;
+                ensureDir(bdir);
+                std::wstring saved = bdir + L"\\" + safeId + L".exe";
+                if (!MoveFileExW(dlPath.c_str(), saved.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    CopyFileW(dlPath.c_str(), saved.c_str(), FALSE);
+                    DeleteFileW(dlPath.c_str());
+                }
+                postMsg(4, saved); // код 4: установщик .exe — спросить пользователя и запустить только по «Да»
+                return;
+            }
+            isFull = true; // SFX-сборка: отдельная папка Mods\<id> + профиль
+        }
         // Для full-сборок из каталога — отдельная папка Mods\<sanitized_id>, чтобы разные издания
         // с одинаковой корневой папкой внутри архива никогда не перезатирали друг друга.
         std::wstring unpackDir = destDir;
@@ -9198,13 +9912,10 @@ static LRESULT CALLBACK CatProgressSubclassProc(HWND hwnd, UINT msg, WPARAM wp, 
 
 // ----------------------------- общая обработка Drag & Drop / «Из файла…» -----------------------------
 static void catApplyTopmost(bool on) {
-    if (on) {
-        if (g_main && IsWindow(g_main)) SetWindowPos(g_main, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (g_catDlg && IsWindow(g_catDlg)) SetWindowPos(g_catDlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    } else {
-        if (g_catDlg && IsWindow(g_catDlg)) SetWindowPos(g_catDlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (g_main && IsWindow(g_main)) SetWindowPos(g_main, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
+    // Каталог управляет только собственным окном; topmost главного окна — исключительно [Settings] MainTopmost.
+    if (!g_catDlg || !IsWindow(g_catDlg)) return;
+    SetWindowPos(g_catDlg, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 static bool catEndsWith(const std::wstring& s, const wchar_t* ext) {
     size_t n = wcslen(ext);
@@ -9277,6 +9988,123 @@ static void collectBndFilesRecursive(const std::wstring& dir, std::vector<std::w
     FindClose(h);
 }
 
+// ----------------------------- .exe: готовый билд / SFX-архив / установщик -----------------------------
+// Признаки того, что рядом с .exe уже лежат файлы игры (Variant A).
+static bool dirHasGamePayload(const std::wstring& dir) {
+    if (dir.empty() || !isDir(dir)) return false;
+    if (isDir(dir + L"\\data")) return true;
+    if (fileExists(dir + L"\\gamedata.bnd")) return true;
+    if (fileExists(dir + L"\\UnityPlayer.dll")) return true;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*_Data").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        bool found = false;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) { found = true; break; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (found) return true;
+    }
+    return false;
+}
+
+// Variant A: .exe уже среди файлов игры (data\, gamedata.bnd, UnityPlayer.dll, *_Data\)
+// либо это bin\*.exe, а в родителе bin\ есть data\. Возвращает корень сборки или L"".
+static std::wstring detectReadyGameRoot(const std::wstring& exePath) {
+    std::wstring dir = parentDir(exePath);
+    if (dir.empty()) return L"";
+    if (lower(baseName(dir)) == L"bin") {
+        std::wstring par = parentDir(dir);
+        if (!par.empty() && par != dir && dirHasGamePayload(par)) return par;
+    }
+    if (dirHasGamePayload(dir)) return dir;
+    return L"";
+}
+
+static void collectModsSubdirs(const std::wstring& modsDir, std::vector<std::wstring>& outLower) {
+    outLower.clear();
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((modsDir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        outLower.push_back(lower(fd.cFileName));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// Ручной запуск установщика (Variant C — только после явного «Да» в предупреждении).
+// Снимок подпапок Mods\ + фоновое ожидание процесса (WaitForSingleObject, без блокировки UI):
+// после завершения установщика предлагаем добавить появившуюся сборку.
+static bool launchInstallerAndWatch(HWND owner, const std::wstring& exePath) {
+    const std::wstring modsDir = exeDir() + L"\\Mods";
+    ensureDir(modsDir);
+    std::vector<std::wstring> beforeDirs;
+    collectModsSubdirs(modsDir, beforeDirs);
+    std::wstring beforeRoot, beforeRel = findExeRel(modsDir, &beforeRoot);
+    bool modsHadGame = !beforeRel.empty();
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = owner;
+    sei.lpVerb = L"open";
+    sei.lpFile = exePath.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) return false;
+    if (sei.hProcess) {
+        HANDLE hp = sei.hProcess;
+        std::wstring instName = baseName(exePath);
+        HWND mainWnd = g_main;
+        std::thread([hp, modsDir, beforeDirs, modsHadGame, instName, mainWnd]() {
+            WaitForSingleObject(hp, INFINITE);
+            CloseHandle(hp);
+            Sleep(1200); // дать установщику/его дочерним процессам дописать файлы
+            std::vector<std::wstring> roots;
+            auto addRoot = [&](const std::wstring& r) {
+                if (r.empty()) return;
+                std::wstring nr = normPath(r);
+                for (auto& x : roots) if (normPath(x) == nr) return;
+                roots.push_back(r);
+            };
+            if (!modsHadGame) {
+                std::wstring root, rel = findExeRel(modsDir, &root);
+                if (!rel.empty()) addRoot(root);
+            }
+            std::vector<std::wstring> afterDirs;
+            collectModsSubdirs(modsDir, afterDirs);
+            for (auto& d : afterDirs) {
+                bool existed = false;
+                for (auto& b : beforeDirs) if (b == d) { existed = true; break; }
+                if (existed) continue;
+                std::wstring newDir;
+                WIN32_FIND_DATAW fd{};
+                HANDLE h = FindFirstFileW((modsDir + L"\\*").c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && lower(fd.cFileName) == d) {
+                            newDir = modsDir + L"\\" + fd.cFileName;
+                            break;
+                        }
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+                if (newDir.empty()) continue;
+                std::wstring root, rel = findExeRel(newDir, &root);
+                if (!rel.empty()) addRoot(root);
+            }
+            if (roots.empty()) return;
+            if (mainWnd && IsWindow(mainWnd)) {
+                auto* res = new InstallerWatchResult{ instName, std::move(roots) };
+                if (!PostMessageW(mainWnd, WM_APP_INSTALLER_DONE, 0, (LPARAM)res)) delete res;
+            }
+        }).detach();
+    }
+    return true;
+}
+
 // Единая обработка сброшенных/выбранных путей для главного окна и KDS Catalog
 static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& paths, bool fromCatalog) {
     if (paths.empty()) return;
@@ -9314,8 +10142,54 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
         ArchiveKind ak = CatalogDetectArchive(pth);
         if (ak == ARCHIVE_UNKNOWN) {
             failed++;
-            failMessages.push_back(baseName(pth) + L": файл не является архивом (ZIP/7z/RAR)");
+            failMessages.push_back(baseName(pth) + L": файл не является архивом или корректным .exe (ZIP/7z/RAR/BND/EXE — MZ и размер > 64 КБ)");
             continue;
+        }
+        if (ak == ARCHIVE_EXE) {
+            // Variant A — готовый .exe среди файлов игры: сразу добавляем корень через addProfileFromDir
+            std::wstring readyRoot = detectReadyGameRoot(pth);
+            if (!readyRoot.empty()) {
+                int pidx = -1; bool existed = false;
+                if (addProfileFromDir(readyRoot, &pidx, &existed)) {
+                    if (existed) updatedProfiles++; else addedProfiles++;
+                    lastProfileIdx = pidx;
+                    const Profile& pr = g.profiles[pidx];
+                    std::wstring pm = existed
+                        ? (L"Сборка «" + pr.name + L"» уже была в списке — файлы обновлены (" + pr.dir + L").")
+                        : (L"Готово! Сборка «" + pr.name + L"» добавлена в профили (" + pr.dir + L").");
+                    profileMsgs.push_back(pm);
+                    lastStatus = pm;
+                } else {
+                    failed++;
+                    failMessages.push_back(baseName(pth) + L": не удалось добавить сборку из «" + readyRoot + L"»");
+                }
+                continue;
+            }
+            // Variant B — SFX-архив (7z/RAR внутри .exe): безопасный листинг tar.exe -tf (сам .exe не запускаем)
+            std::vector<std::wstring> tarEntries;
+            std::wstring tarErr;
+            bool isSfx = CatalogTarList(pth, tarEntries, tarErr) && !tarEntries.empty();
+            if (!isSfx) {
+                // Variant C — обычный установщик (Setup.exe, Inno/NSIS): НИКОГДА не запускаем молча
+                std::wstring fname = baseName(pth);
+                std::wstring prompt = L"Файл «" + fname + L"» похож на установщик (рядом нет файлов игры).\r\n"
+                                      L"Запустить его вручную?\r\n\r\n"
+                                      L"Совет: устанавливайте в папку Mods\\ (после установки нажмите «+ Добавить папку сборки…» или «Найти игры…»).";
+                if (MessageBoxW(owner, prompt.c_str(), L"Похоже на установщик", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    std::wstring advice = L"Установщик «" + fname + L"» запущен. Установите сборку в папку Mods\\, затем нажмите «+ Добавить папку сборки…» или «Найти игры…» — новая сборка появится в профилях.";
+                    if (launchInstallerAndWatch(owner, pth)) {
+                        profileMsgs.push_back(advice);
+                        lastStatus = advice;
+                    } else {
+                        failed++;
+                        failMessages.push_back(baseName(pth) + L": не удалось запустить установщик");
+                    }
+                } else {
+                    lastStatus = L"Установщик «" + fname + L"» не запускался.";
+                }
+                continue;
+            }
+            // isSfx → распаковка ниже общим путём через CatalogUnpackTar (с проверкой Zip Slip)
         }
         wchar_t tmp[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tmp);
@@ -9334,8 +10208,8 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
         if (ur == UNPACK_TAR_MISSING || ur == UNPACK_TAR_FAILED) {
             deleteDirRecursive(staging);
             failed++;
-            failMessages.push_back(baseName(pth) + L": не удалось распаковать 7z/RAR" + (err.empty() ? L"" : (L" (" + err + L")")));
-            lastStatus = L"Не удалось распаковать 7z/RAR";
+            failMessages.push_back(baseName(pth) + L": не удалось распаковать архив (7z/RAR/SFX)" + (err.empty() ? L"" : (L" (" + err + L")")));
+            lastStatus = L"Не удалось распаковать архив 7z/RAR/SFX";
             if (!pth.empty()) catRevealInExplorer(pth);
             continue;
         }
@@ -9387,6 +10261,7 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
                 std::wstring rel = rootInStaging.substr(staging.size());
                 while (!rel.empty() && (rel[0] == L'\\' || rel[0] == L'/')) rel.erase(rel.begin());
                 if (fromCatalog) destRoot = rel.empty() ? destBase : (destBase + L"\\" + rel);
+                else if (ak == ARCHIVE_EXE) destRoot = destBase + L"\\" + nm; // SFX .exe: всегда Mods\<имя> (внутренняя структура сохраняется)
                 else destRoot = rel.empty() ? (destBase + L"\\" + nm) : (destBase + L"\\" + rel);
                 ensureDir(parentDir(destRoot));
                 copyDirRecursive(rootInStaging, destRoot);
@@ -9527,7 +10402,8 @@ static std::wstring catGetDownloadsDir() {
 
 static bool catDlIsTargetFile(const std::wstring& lowName) {
     return catEndsWith(lowName, L".zip") || catEndsWith(lowName, L".7z") ||
-           catEndsWith(lowName, L".rar") || catEndsWith(lowName, L".bnd");
+           catEndsWith(lowName, L".rar") || catEndsWith(lowName, L".bnd") ||
+           catEndsWith(lowName, L".exe");
 }
 
 static void catStopDownloadWatch(HWND timerHwnd) {
@@ -9600,9 +10476,13 @@ static void catDlWatchTick(HWND hwnd) {
             g_catDlLastSize.erase(lowName);
             continue;
         }
-        // 4) для .zip/.7z/.rar — магические байты формата
+        // 4) для .zip/.7z/.rar — магические байты формата; для .exe — MZ и размер > 64 КБ
         bool arch = catEndsWith(lowName, L".zip") || catEndsWith(lowName, L".7z") || catEndsWith(lowName, L".rar");
         if (arch && CatalogDetectArchive(full) == ARCHIVE_UNKNOWN) {
+            g_catDlLastSize.erase(lowName);
+            continue;
+        }
+        if (catEndsWith(lowName, L".exe") && CatalogDetectArchive(full) != ARCHIVE_EXE) {
             g_catDlLastSize.erase(lowName);
             continue;
         }
@@ -9730,7 +10610,9 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SYSCOMMAND: {
         if ((wp & 0xFFF0) == SC_MINIMIZE) {
+            // Сворачиваем лаунчер (и каталог вместе с ним); при восстановлении главного окна каталог вернётся.
             if (g_main && IsWindow(g_main)) ShowWindow(g_main, SW_MINIMIZE);
+            ShowWindow(hwnd, SW_MINIMIZE);
             return 0;
         }
         break;
@@ -9739,12 +10621,13 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TIMER_CAT_DLWATCH) { catDlWatchTick(hwnd); return 0; }
         break;
     }
-    case WM_DROPFILES: {
-        HDROP hDrop = (HDROP)wp;
-        std::vector<std::wstring> paths;
-        collectDropPaths(hDrop, paths);
-        DragFinish(hDrop);
-        handleDroppedItems(hwnd, paths, true);
+    case WM_APP_DROP_PATHS: {
+        DropPathsMsg* m = (DropPathsMsg*)lp;
+        if (m) {
+            auto paths = std::move(m->paths);
+            delete m;
+            handleDroppedItems(hwnd, paths, true);
+        }
         return 0;
     }
     case WM_APP_CATALOG_REFRESH_DONE: {
@@ -9769,10 +10652,29 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         delete pstr;
         if (wp == 3) {
             catSetDownloading(false);
-            if (g_catStatus) SetWindowTextW(g_catStatus, L"Не удалось распаковать 7z/RAR");
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Не удалось распаковать 7z/RAR/SFX");
             if (!msg.empty()) catRevealInExplorer(msg);
             MessageBoxW(hwnd, L"Не удалось распаковать архив через tar.exe.\r\n"
                               L"Открыта папка с архивом — распакуйте его вручную (7-Zip/WinRAR) в папку установки и добавьте сборку кнопкой «Добавить…».", L"Каталог", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
+        if (wp == 4) {
+            // Скачанный .exe — обычный установщик (не SFX): спрашиваем и запускаем только по явному «Да»
+            catSetDownloading(false);
+            std::wstring fname = baseName(msg);
+            std::wstring prompt = L"Файл «" + fname + L"» похож на установщик (рядом нет файлов игры).\r\n"
+                                  L"Запустить его вручную?\r\n\r\n"
+                                  L"Совет: устанавливайте в папку Mods\\ (после установки нажмите «+ Добавить папку сборки…» или «Найти игры…»).";
+            if (MessageBoxW(hwnd, prompt.c_str(), L"Похоже на установщик", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                if (launchInstallerAndWatch(hwnd, msg)) {
+                    if (g_catStatus) SetWindowTextW(g_catStatus, L"Установщик запущен. Установите сборку в папку Mods\\, затем добавьте её кнопкой «+ Добавить папку сборки…» или «Найти игры…».");
+                } else {
+                    if (g_catStatus) SetWindowTextW(g_catStatus, L"Не удалось запустить установщик");
+                    MessageBoxW(hwnd, (L"Не удалось запустить установщик:\r\n" + msg).c_str(), L"Каталог", MB_OK | MB_ICONWARNING);
+                }
+            } else {
+                if (g_catStatus) SetWindowTextW(g_catStatus, (L"Установщик «" + fname + L"» сохранён в backups\\catalog, но не запускался").c_str());
+            }
             return 0;
         }
         catSetDownloading(false);
@@ -9818,10 +10720,10 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OPENFILENAMEW ofn{};
             ofn.lStructSize = sizeof(ofn);
             ofn.hwndOwner = hwnd;
-            ofn.lpstrFilter = L"Архивы и моды (*.zip;*.7z;*.rar;*.bnd)\0*.zip;*.7z;*.rar;*.bnd\0Все файлы (*.*)\0*.*\0";
+            ofn.lpstrFilter = L"Архивы, моды и установщики (*.zip;*.7z;*.rar;*.bnd;*.exe)\0*.zip;*.7z;*.rar;*.bnd;*.exe\0Все файлы (*.*)\0*.*\0";
             ofn.lpstrFile = file;
             ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrTitle = L"Выбрать архив или .bnd-мод";
+            ofn.lpstrTitle = L"Выбрать архив, .bnd-мод или .exe (сборка/установщик)";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
             if (GetOpenFileNameW(&ofn)) {
                 std::vector<std::wstring> one{ file };
@@ -9927,10 +10829,11 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY: {
         catStopDownloadWatch(hwnd);
+        disableWindowDrop(hwnd);
+        if (g_dropOverlayOwner == hwnd) dropHideOverlay();
         g_catDlProcessed.clear();
-        // при закрытии каталога всегда снимаем topmost с главного окна
-        if (g_main && IsWindow(g_main))
-            SetWindowPos(g_main, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        g_catMinimizedWithMain = false;
+        // Закрытие каталога не должно снимать topmost с главного окна: им владеет только MainTopmost.
         g_catDlg = nullptr;
         g_catBtnFile = nullptr;
         g_catChkTopmost = nullptr;
@@ -9962,8 +10865,23 @@ static void openCatalogWindow() {
     if (x < rc.left) x = rc.left; if (y < rc.top) y = rc.top;
     // фиксированный размер: без WS_MAXIMIZEBOX и без WS_THICKFRAME (только свернуть/закрыть)
     DWORD catStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    g_catDlg = CreateWindowExW(0, L"KDSCatalog", L"Каталог сборок и модов", catStyle,
-        x, y, w, h, g_main, nullptr, hInst, nullptr);
+    // WS_EX_TOOLWINDOW: у каталога нет отдельной кнопки на панели задач (как и раньше у owned-окна),
+    // но обычный заголовок окна сохраняется; владелец — скрытое окно, чтобы topmost каталога
+    // не был связан с topmost главного окна (Windows связывает флаги topmost у owner/owned пары).
+    if (!g_catOwner || !IsWindow(g_catOwner)) {
+        static bool regOwner = false;
+        if (!regOwner) {
+            WNDCLASSW owc{};
+            owc.lpfnWndProc = DefWindowProcW;
+            owc.hInstance = hInst;
+            owc.lpszClassName = L"KDSCatalogOwner";
+            RegisterClassW(&owc);
+            regOwner = true;
+        }
+        g_catOwner = CreateWindowExW(WS_EX_TOOLWINDOW, L"KDSCatalogOwner", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    }
+    g_catDlg = CreateWindowExW(WS_EX_TOOLWINDOW, L"KDSCatalog", L"Каталог сборок и модов", catStyle,
+        x, y, w, h, g_catOwner ? g_catOwner : nullptr, nullptr, hInst, nullptr);
     if (g_catDlg) {
         g_catIconBig = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
         g_catIconSmall = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
@@ -10007,7 +10925,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         }
     }
     if (dpi > 0) g_dpiScale = (float)dpi / 96.0f;
-    HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // OLE (STA) обязателен для RegisterDragDrop/IDropTarget; OleInitialize сам вызывает CoInitializeEx.
+    HRESULT comHr = OleInitialize(nullptr);
     (void)comHr;
 
     // GDI+ для баннера (фон/логотип/иконка из ресурсов) + AllowDark для тёмных ComboBox (Win10/11)
@@ -10188,6 +11107,7 @@ benchMark(L"overlay create + hotkeys");
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
+    applyMainTopmost(); // [Settings] MainTopmost=1 — главное окно поверх остальных
     showPage(0);
     benchMark(L"ShowWindow+UpdateWindow+showPage(0) [WINDOW VISIBLE]");
 
@@ -10263,7 +11183,7 @@ benchMark(L"overlay create + hotkeys");
     g_logoKds.reset();
     g_neighborIcon.reset();
     if (g_gdiplusToken) { Gdiplus::GdiplusShutdown(g_gdiplusToken); g_gdiplusToken = 0; }
-    if (SUCCEEDED(comHr)) CoUninitialize();
+    if (SUCCEEDED(comHr)) OleUninitialize();
     return (int)msg.wParam;
 }
 #endif
