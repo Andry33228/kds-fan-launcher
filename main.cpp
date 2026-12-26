@@ -213,7 +213,8 @@ HICON g_gameIcon = nullptr;
 // forward declarations
 static HWND g_catDlg = nullptr;
 static HWND g_catOwner = nullptr;            // скрытый владелец каталога: не связывает topmost каталога с g_main
-static bool g_catMinimizedWithMain = false;  // каталог был свёрнут вместе с главным окном — развернуть при восстановлении
+static bool g_catHiddenByMinimize = false;   // каталог скрыт (SW_HIDE) вместе со свёрнутым главным окном — вернуть при восстановлении
+static void applyCatalogTopmost();           // переприменить независимый topmost каталога по его галочке
 void speedrunPbLoad();
 void speedrunPbShowDialog(HWND owner);
 static void catalogOnThemeChanged();
@@ -6026,22 +6027,45 @@ LRESULT CALLBACK TabSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
 }
 
 // ----------------------------- owner-draw комбобоксы -----------------------------
+// Фон текстового поля и текст выбранного пункта. Внешнюю рамку (1 px), разделитель и стрелку
+// рисует ТОЛЬКО ComboSubclassProc::WM_PAINT по полному clientRect; здесь их нет, чтобы
+// WM_DRAWITEM (ODS_COMBOBOXEDIT) не рисовал вторую рамку/разделитель/стрелку поверх.
 static void drawComboEdit(DRAWITEMSTRUCT* dis) {
+    if (!dis) return;
     HWND h = dis->hwndItem;
+    // В WM_DRAWITEM hwndItem может быть внутренним окном ComboBox — приводим к самому ComboBox
+    wchar_t cls[32] = {};
+    if (h) GetClassNameW(h, cls, 32);
+    if (lstrcmpiW(cls, L"ComboBox") != 0) {
+        HWND p = h ? GetParent(h) : nullptr;
+        if (p) {
+            GetClassNameW(p, cls, 32);
+            if (lstrcmpiW(cls, L"ComboBox") == 0) h = p;
+        }
+    }
     HDC hdc = dis->hDC;
-    RECT rc = dis->rcItem;
     bool dark = g.darkTheme;
     bool disabled = !IsWindowEnabled(h);
     bool inCard = controlInsideCard(h);
     COLORREF bg = dark ? (inCard ? COL_DARK_CARD : COL_DARK_PANEL) : COL_LIGHT_CARD;
     if (disabled) bg = dark ? RGB(38, 38, 44) : RGB(232, 221, 196);
 
-    HBRUSH br = CreateSolidBrush(bg);
-    FillRect(hdc, &rc, br);
-    DeleteObject(br);
-    HBRUSH fb = CreateSolidBrush(dark ? COL_DARK_CARD_BORDER : COL_LIGHT_CARD_BORDER);
-    FrameRect(hdc, &rc, fb);
-    DeleteObject(fb);
+    RECT cr{};
+    if (!GetClientRect(h, &cr)) cr = dis->rcItem;
+    RECT fillRc = dis->rcItem;
+    if (dis->itemState & ODS_COMBOBOXEDIT) {
+        // Поле выбранного пункта: только внутренняя область текста — без рамки, разделителя и кнопки
+        fillRc.left = (std::max)(fillRc.left, cr.left + SC(2));
+        fillRc.top = (std::max)(fillRc.top, cr.top + SC(2));
+        fillRc.right = (std::min)(fillRc.right, cr.right - SC(19));
+        fillRc.bottom = (std::min)(fillRc.bottom, cr.bottom - SC(2));
+        if (fillRc.right <= fillRc.left || fillRc.bottom <= fillRc.top) { fillRc.left = fillRc.top = fillRc.right = fillRc.bottom = 0; }
+    }
+    if (fillRc.right > fillRc.left && fillRc.bottom > fillRc.top) {
+        HBRUSH br = CreateSolidBrush(bg);
+        FillRect(hdc, &fillRc, br);
+        DeleteObject(br);
+    }
 
     wchar_t buf[512] = {};
     int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
@@ -6052,41 +6076,16 @@ static void drawComboEdit(DRAWITEMSTRUCT* dis) {
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, disabled ? (dark ? RGB(120, 120, 130) : RGB(150, 140, 120))
                                : (dark ? COL_DARK_TEXT : RGB(42, 33, 19)));
-    RECT tr = rc;
+    // Текст всегда позиционируем от clientRect комбобокса — одинаково для WM_PAINT и WM_DRAWITEM
+    RECT tr = cr;
     tr.left += SC(6);
     tr.right -= SC(20);
     DrawTextW(hdc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    // кнопка выпадающего списка — тоже своя, без системной белой кнопки
-    RECT btn{ rc.right - SC(17), rc.top + 1, rc.right - 1, rc.bottom - 1 };
-    COLORREF btnBg = disabled ? (dark ? RGB(38, 38, 44) : RGB(220, 210, 185))
-                              : (dark ? COL_DARK_CARD : RGB(232, 221, 196));
-    br = CreateSolidBrush(btnBg);
-    FillRect(hdc, &btn, br);
-    DeleteObject(br);
-    HPEN sep = CreatePen(PS_SOLID, 1, dark ? COL_DARK_CARD_BORDER : COL_LIGHT_CARD_BORDER);
-    HGDIOBJ oP = SelectObject(hdc, sep);
-    MoveToEx(hdc, btn.left, btn.top + 1, nullptr);
-    LineTo(hdc, btn.left, btn.bottom - 1);
-    SelectObject(hdc, oP);
-    DeleteObject(sep);
-
-    int cx = (btn.left + btn.right) / 2;
-    int cy = (btn.top + btn.bottom) / 2;
-    // стрелка-треугольник вместо глифа шрифта
-    COLORREF arrowCol = disabled ? (dark ? RGB(90, 90, 100) : RGB(140, 130, 110))
-                                 : (dark ? RGB(188, 188, 200) : RGB(70, 58, 40));
-    POINT tri[3] = { {cx - SC(4), cy - SC(2)}, {cx + SC(4), cy - SC(2)}, {cx, cy + SC(3)} };
-    HBRUSH ab = CreateSolidBrush(arrowCol);
-    HPEN np = (HPEN)GetStockObject(NULL_PEN);
-    HGDIOBJ ob = SelectObject(hdc, ab);
-    HGDIOBJ op = SelectObject(hdc, np);
-    Polygon(hdc, tri, 3);
-    SelectObject(hdc, op);
-    SelectObject(hdc, ob);
-    DeleteObject(ab);
-
     if (oF) SelectObject(hdc, oF);
+    // Системный WM_DRAWITEM (ODS_COMBOBOXEDIT) рисуется ComboBox'ом напрямую с собственной
+    // служебной 1-px подложкой вокруг rcItem — просим WM_PAINT перерисовать поле целиком
+    // (тогда остаётся ровно одна внешняя рамка/разделитель/стрелка из ComboSubclassProc).
+    if (dis->itemState & ODS_COMBOBOXEDIT) InvalidateRect(h, nullptr, FALSE);
 }
 
 static void drawComboList(DRAWITEMSTRUCT* dis, HWND combo) {
@@ -6131,7 +6130,9 @@ LRESULT CALLBACK ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
     }
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_PAINT) {
-        // Полный перехват: комбобокс не рисует системную кнопку — всё делаем сами.
+        // Полный перехват: комбобокс не рисует системную кнопку. Единственная внешняя рамка (1 px),
+        // разделитель и стрелка-треугольник Polygon рисуются только здесь, по полному clientRect;
+        // drawComboEdit отвечает лишь за фон поля и текст выбранного пункта.
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{}; GetClientRect(hwnd, &rc);
@@ -6140,6 +6141,44 @@ LRESULT CALLBACK ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
         dis.rcItem = rc;
         dis.hDC = hdc;
         drawComboEdit(&dis);
+
+        bool dark = g.darkTheme;
+        bool disabled = !IsWindowEnabled(hwnd);
+        COLORREF border = dark ? COL_DARK_CARD_BORDER : COL_LIGHT_CARD_BORDER;
+        // одна внешняя рамка (1 px) по полному clientRect
+        HBRUSH fb = CreateSolidBrush(border);
+        FrameRect(hdc, &rc, fb);
+        DeleteObject(fb);
+
+        // кнопка выпадающего списка — своя, без системной белой кнопки; один разделитель и одна стрелка
+        RECT btn{ rc.right - SC(17), rc.top + 1, rc.right - 1, rc.bottom - 1 };
+        COLORREF btnBg = disabled ? (dark ? RGB(38, 38, 44) : RGB(220, 210, 185))
+                                  : (dark ? COL_DARK_CARD : RGB(232, 221, 196));
+        HBRUSH br = CreateSolidBrush(btnBg);
+        FillRect(hdc, &btn, br);
+        DeleteObject(br);
+        HPEN sep = CreatePen(PS_SOLID, 1, border);
+        HGDIOBJ oP = SelectObject(hdc, sep);
+        MoveToEx(hdc, btn.left, btn.top + 1, nullptr);
+        LineTo(hdc, btn.left, btn.bottom - 1);
+        SelectObject(hdc, oP);
+        DeleteObject(sep);
+
+        int cx = (btn.left + btn.right) / 2;
+        int cy = (btn.top + btn.bottom) / 2;
+        // стрелка-треугольник вместо глифа шрифта
+        COLORREF arrowCol = disabled ? (dark ? RGB(90, 90, 100) : RGB(140, 130, 110))
+                                     : (dark ? RGB(188, 188, 200) : RGB(70, 58, 40));
+        POINT tri[3] = { {cx - SC(4), cy - SC(2)}, {cx + SC(4), cy - SC(2)}, {cx, cy + SC(3)} };
+        HBRUSH ab = CreateSolidBrush(arrowCol);
+        HPEN np = (HPEN)GetStockObject(NULL_PEN);
+        HGDIOBJ ob = SelectObject(hdc, ab);
+        HGDIOBJ op = SelectObject(hdc, np);
+        Polygon(hdc, tri, 3);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+        DeleteObject(ab);
+
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -8083,15 +8122,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED) {
-            // Каталог больше не owned-окно главного: сворачиваем его вместе с лаунчером вручную
-            if (g_catDlg && IsWindow(g_catDlg) && IsWindowVisible(g_catDlg) && !IsIconic(g_catDlg)) {
-                g_catMinimizedWithMain = true;
-                ShowWindow(g_catDlg, SW_MINIMIZE);
+            // Каталог — не owned-окно главного: SW_MINIMIZE превратил бы его в плавающую мини-полоску.
+            // Поэтому строго прячем (SW_HIDE) и запоминаем флаг для возврата при восстановлении.
+            if (g_catDlg && IsWindow(g_catDlg) && IsWindowVisible(g_catDlg)) {
+                g_catHiddenByMinimize = true;
+                ShowWindow(g_catDlg, SW_HIDE);
             }
-        } else {
-            if (g_catMinimizedWithMain && g_catDlg && IsWindow(g_catDlg)) {
-                g_catMinimizedWithMain = false;
-                ShowWindow(g_catDlg, SW_SHOWNOACTIVATE);
+        } else if (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED) {
+            if (g_catHiddenByMinimize && g_catDlg && IsWindow(g_catDlg)) {
+                g_catHiddenByMinimize = false;
+                // после SIZE_MINIMIZED + SW_HIDE окно могло остаться iconic — обязательно восстановить
+                if (IsIconic(g_catDlg)) ShowWindow(g_catDlg, SW_RESTORE);
+                ShowWindow(g_catDlg, SW_SHOW);
+                // переприменяем независимый topmost на оба окна (у каждого своя галочка)
+                applyMainTopmost();
+                applyCatalogTopmost();
             }
             if (g_achDlg) achRepositionAndRaise();
             else if (g_achPopupDeferred && !g_achDlg && !g_playing && !g_hasProc &&
@@ -9208,7 +9253,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         g_appClosing = true;
         if (g_catDlg && IsWindow(g_catDlg)) DestroyWindow(g_catDlg); // каталог не owned главного — закрываем явно
-        g_catMinimizedWithMain = false;
+        g_catHiddenByMinimize = false;
         disableWindowDrop(hwnd);
         if (g_dropOverlay && IsWindow(g_dropOverlay)) { DestroyWindow(g_dropOverlay); g_dropOverlay = nullptr; g_dropOverlayOwner = nullptr; }
         if (g_hasProc) { TerminateProcess(g_proc.hProcess, 0); g_hasProc = false; }
@@ -9917,6 +9962,13 @@ static void catApplyTopmost(bool on) {
     SetWindowPos(g_catDlg, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
+// Переприменить независимый topmost каталога по его галочке (g_main не трогаем).
+static void applyCatalogTopmost() {
+    if (!g_catDlg || !IsWindow(g_catDlg)) return;
+    bool on = g_catChkTopmost ? (SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED)
+                              : (iniGetInt(L"Settings", L"CatalogTopmost", 1) != 0);
+    catApplyTopmost(on);
+}
 static bool catEndsWith(const std::wstring& s, const wchar_t* ext) {
     size_t n = wcslen(ext);
     return s.size() >= n && _wcsicmp(s.c_str() + s.size() - n, ext) == 0;
@@ -10610,9 +10662,22 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SYSCOMMAND: {
         if ((wp & 0xFFF0) == SC_MINIMIZE) {
-            // Сворачиваем лаунчер (и каталог вместе с ним); при восстановлении главного окна каталог вернётся.
+            // Никакого SW_MINIMIZE для каталога: скрываем (SW_HIDE), чтобы не появлялась
+            // плавающая мини-полоска, и сворачиваем главное окно; при его восстановлении каталог вернётся.
+            g_catHiddenByMinimize = true;
+            ShowWindow(g_catDlg ? g_catDlg : hwnd, SW_HIDE);
             if (g_main && IsWindow(g_main)) ShowWindow(g_main, SW_MINIMIZE);
-            ShowWindow(hwnd, SW_MINIMIZE);
+            return 0;
+        }
+        break;
+    }
+    case WM_SIZE: {
+        if (wp == SIZE_MINIMIZED) {
+            // Защита от системного сворачивания (Win+D / прямой ShowWindow(cat, SW_MINIMIZE)):
+            // вместо мини-полоски скрываем каталог и сворачиваем главное окно.
+            g_catHiddenByMinimize = true;
+            ShowWindow(hwnd, SW_HIDE);
+            if (g_main && IsWindow(g_main) && !IsIconic(g_main)) ShowWindow(g_main, SW_MINIMIZE);
             return 0;
         }
         break;
@@ -10824,6 +10889,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (r != IDYES) return 0;
             g_catCancel.store(true);
         }
+        g_catHiddenByMinimize = false;
         DestroyWindow(hwnd);
         return 0;
     }
@@ -10832,7 +10898,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         disableWindowDrop(hwnd);
         if (g_dropOverlayOwner == hwnd) dropHideOverlay();
         g_catDlProcessed.clear();
-        g_catMinimizedWithMain = false;
+        g_catHiddenByMinimize = false;
         // Закрытие каталога не должно снимать topmost с главного окна: им владеет только MainTopmost.
         g_catDlg = nullptr;
         g_catBtnFile = nullptr;
