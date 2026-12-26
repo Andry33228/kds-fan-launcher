@@ -209,6 +209,28 @@ ULONGLONG g_srFlashTick = 0;
 // -------- Челлендж с временным мутатором (безопасный авто-откат) --------
 bool g_srPendingRollback = false;   // флаг: нужен откат gamedata.bnd.orig при следующем старте
 wstring g_srChallengeProfileDir;    // папка сборки, на которую применялся временный мутатор
+// -------- Авто-спидран по GameLogicLog##.xml (только чтение файла-лога; без ReadProcessMemory/инжекта) --------
+struct GameLogWatch {
+    bool active = false;                 // наблюдение включено на время игровой сессии
+    vector<wstring> dirs;                // отслеживаемые папки (сейв-папка и папка exe)
+    vector<wstring> known;               // lower(полный путь) файлов, существовавших до старта (и уже обработанных)
+    wstring currentFile;                 // новый лог, который читаем сейчас
+    unsigned long long readPos = 0;      // позиция чтения хвоста текущего файла
+    std::string carry;                   // недописанная строка между чтениями
+    bool startedForCurrent = false;      // авто-старт уже выполнен для текущего файла/уровня
+    wstring currentLevel;                // значение <level value="..."> текущего авто-забега
+    bool autoStarted = false;            // был ли авто-старт в этой сессии (для сплита/сброса)
+    wstring episodeDisplay;              // «1.4 Яблочный пирог» для оверлея
+    // временное включение loggamelogic="true" в gameoptions.xml (точный возврат байт в finishSession)
+    bool optChanged = false;
+    wstring optPath;
+    std::string optOrigBytes;
+};
+static GameLogWatch g_gl;
+constexpr UINT_PTR TIMER_GLOG = 0x5152;  // опрос GameLogicLog##.xml раз в ~250 мс
+static void glogAutoPrepare(const Profile& p);
+static void glogAutoStop();
+static void glogPoll();
 HICON g_gameIcon = nullptr;
 // forward declarations
 static HWND g_catDlg = nullptr;
@@ -1610,6 +1632,11 @@ wstring lower(wstring s) {
     return s;
 }
 bool fileExists(const wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+static wstring envW(const wchar_t* name) {
+    wchar_t buf[2048] = {};
+    DWORD n = GetEnvironmentVariableW(name, buf, 2048);
+    return (n > 0 && n < 2048) ? wstring(buf, n) : wstring();
+}
 bool isDir(const wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
@@ -1633,6 +1660,15 @@ std::string toUtf8(const wstring& s) {
     std::string out((size_t)n, '\0');
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n, nullptr, nullptr);
     return out;
+}
+// Трассировка авто-спидрана для песочницы (пишется только если задана KDS_SPEEDRUN_TRACE; в обычной работе — no-op).
+static void srTrace(const wstring& line) {
+    wstring path = envW(L"KDS_SPEEDRUN_TRACE");
+    if (path.empty()) return;
+    std::ofstream f(path.c_str(), std::ios::app | std::ios::binary);
+    if (!f) return;
+    std::string u8 = toUtf8(line + L"\n");
+    f.write(u8.data(), (std::streamsize)u8.size());
 }
 bool ensureDir(const wstring& path) {
     if (path.empty()) return false;
@@ -2124,6 +2160,12 @@ std::pair<int, int> targetResolution(const wstring& label) {
     return {a, b};
 }
 wstring documentsDir() {
+    // Тестовый хук песочницы: перенаправить «Документы» (и JoWooD-сейвы) в %TEMP%, не трогая реальные
+    wstring testDir = envW(L"KDS_DOCUMENTS_DIR");
+    if (!testDir.empty()) {
+        while (testDir.size() > 3 && (testDir.back() == L'\\' || testDir.back() == L'/')) testDir.pop_back();
+        return testDir;
+    }
     PWSTR path = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &path)) && path) {
         wstring r = path;
@@ -3098,7 +3140,243 @@ std::vector<TgaSource> findLoadingTgas(const Profile& p) {
 
 bool parseZipEntries(const std::string& bytes, std::vector<ZipEntryInfo>& out);
 bool extractZipEntryData(const std::string& bytes, const ZipEntryInfo& e, std::string& outData);
-bool applyMutators(const Profile& p, double woodyF, double neighF, double angryF, wstring& report) {
+// ----------------------------- «Случайный челлендж»: временная правка leveldata.xml -----------------------------
+// КДС: time = 12 ед. на 1 секунду (0 = бесконечно); minquota = порог рейтинга.
+constexpr int CHALLENGE_TIME_LIMIT = 1440; // 120 секунд (time="1440")
+constexpr int CHALLENGE_MIN_QUOTA = 80;    // порог рейтинга 80% (minquota="80")
+// Карта «эпизод КДС1 (EPISODES1[ei]) → имя уровня в leveldata.xml» (реальные имена из игры).
+static const wchar_t* const CHALLENGE_LEVELS_KDS1[14] = {
+    L"level_peep", L"level_sofa", L"level_mail", L"level_pie", L"level_piano", L"level_bath",
+    L"level_art", L"level_suntan", L"level_pig", L"level_barbecue",
+    L"level_laundry", L"level_fitness", L"level_DIY", L"level_hunter"
+};
+struct ChallengeLevelPatch {
+    wstring levelName;            // напр. L"level_pie"
+    bool onlyThisLevel = false;   // «Только этот уровень»: остальным set/level ставим state="locked"
+    bool setTime = false;         // time="1440" (только если атрибут time уже есть в <level>)
+    bool setMinQuota = false;     // minquota="80" (только если атрибут minquota уже есть в <level>)
+};
+struct CxlTag {
+    size_t start = 0, end = 0;    // [start, end) — тег целиком вместе с '>'
+    bool isSet = false;
+    bool selfClose = false;
+    wstring name;                 // значение атрибута name
+    int enclosingSet = -1;        // для <level>: индекс объемлющего <set> в общем списке тегов
+};
+// Ищет атрибут attr в тексте тега (вне значений других атрибутов). Возвращает диапазон значения и кавычку.
+static bool cxlFindAttr(const wstring& tag, const wchar_t* attr, size_t& valStart, size_t& valEnd, wchar_t& quote) {
+    size_t i = 1;
+    while (i < tag.size() && !iswspace((wint_t)tag[i]) && tag[i] != L'>' && tag[i] != L'/') i++; // имя тега
+    while (i < tag.size()) {
+        while (i < tag.size() && iswspace((wint_t)tag[i])) i++;
+        if (i >= tag.size() || tag[i] == L'>' || tag[i] == L'/') break;
+        size_t ns = i;
+        while (i < tag.size() && !iswspace((wint_t)tag[i]) && tag[i] != L'=' && tag[i] != L'>' && tag[i] != L'/') i++;
+        wstring an = tag.substr(ns, i - ns);
+        while (i < tag.size() && iswspace((wint_t)tag[i])) i++;
+        if (i >= tag.size() || tag[i] != L'=') continue;
+        i++;
+        while (i < tag.size() && iswspace((wint_t)tag[i])) i++;
+        if (i >= tag.size() || (tag[i] != L'"' && tag[i] != L'\'')) continue;
+        wchar_t q = tag[i++];
+        size_t vs = i;
+        while (i < tag.size() && tag[i] != q) i++;
+        if (i >= tag.size()) break;
+        size_t ve = i;
+        if (_wcsicmp(an.c_str(), attr) == 0) { valStart = vs; valEnd = ve; quote = q; return true; }
+        i++;
+    }
+    return false;
+}
+// Меняет значение атрибута; при onlyIfExists=false добавляет атрибут перед '/>' или '>'.
+static wstring cxlSetAttr(const wstring& tag, const wchar_t* attr, const wstring& value, bool onlyIfExists) {
+    size_t vs = 0, ve = 0; wchar_t q = L'"';
+    if (cxlFindAttr(tag, attr, vs, ve, q)) {
+        if (tag.compare(vs, ve - vs, value) == 0) return tag;
+        wstring r = tag;
+        r.replace(vs, ve - vs, value);
+        return r;
+    }
+    if (onlyIfExists) return tag; // «без ломки структуры XML»: несуществующие атрибуты не добавляем
+    size_t ins = tag.size();
+    if (ins >= 2 && tag[ins - 2] == L'/') ins -= 2;
+    else if (ins >= 1 && tag[ins - 1] == L'>') ins -= 1;
+    while (ins > 0 && iswspace((wint_t)tag[ins - 1])) ins--;
+    return tag.substr(0, ins) + L" " + attr + L"=\"" + value + L"\"" + tag.substr(ins);
+}
+// Сканирует XML leveldata.xml: теги <set ...> и <level ...> с диапазонами и вложенностью.
+static std::vector<CxlTag> cxlScanTags(const wstring& doc) {
+    std::vector<CxlTag> tags;
+    std::vector<size_t> setStack;
+    size_t i = 0, n = doc.size();
+    while (i < n) {
+        size_t lt = doc.find(L'<', i);
+        if (lt == wstring::npos) break;
+        if (doc.compare(lt, 4, L"<!--") == 0) {
+            size_t ce = doc.find(L"-->", lt + 4);
+            if (ce == wstring::npos) break;
+            i = ce + 3;
+            continue;
+        }
+        if (lt + 1 < n && doc[lt + 1] == L'/') {
+            if (doc.compare(lt, 5, L"</set") == 0 && !setStack.empty()) setStack.pop_back();
+            size_t gt = doc.find(L'>', lt);
+            if (gt == wstring::npos) break;
+            i = gt + 1;
+            continue;
+        }
+        if (lt + 1 < n && doc[lt + 1] == L'?') {
+            size_t gt = doc.find(L"?>", lt);
+            if (gt == wstring::npos) break;
+            i = gt + 2;
+            continue;
+        }
+        size_t j = lt + 1; wchar_t q = 0;
+        while (j < n) {
+            wchar_t c = doc[j];
+            if (q) { if (c == q) q = 0; }
+            else if (c == L'"' || c == L'\'') q = c;
+            else if (c == L'>') break;
+            j++;
+        }
+        if (j >= n) break;
+        size_t te = j + 1;
+        wstring tagText = doc.substr(lt, te - lt);
+        auto boundary = [&](size_t pos) { return pos < tagText.size() && (iswspace((wint_t)tagText[pos]) || tagText[pos] == L'>' || tagText[pos] == L'/'); };
+        bool isSetTag = tagText.size() > 4 && _wcsnicmp(tagText.c_str(), L"<set", 4) == 0 && boundary(4);
+        bool isLevelTag = tagText.size() > 6 && _wcsnicmp(tagText.c_str(), L"<level", 6) == 0 && boundary(6);
+        if (isSetTag || isLevelTag) {
+            CxlTag t{};
+            t.start = lt; t.end = te; t.isSet = isSetTag;
+            t.selfClose = (te >= 2 && doc[te - 2] == L'/');
+            size_t vs = 0, ve = 0; wchar_t qq = 0;
+            if (cxlFindAttr(tagText, L"name", vs, ve, qq)) t.name = tagText.substr(vs, ve - vs);
+            if (isSetTag) {
+                tags.push_back(t);
+                if (!t.selfClose) setStack.push_back(tags.size() - 1);
+            } else {
+                t.enclosingSet = setStack.empty() ? -1 : (int)setStack.back();
+                tags.push_back(t);
+            }
+        }
+        i = te;
+    }
+    return tags;
+}
+// Правка leveldata.xml на уровне строк (структура, порядок атрибутов и остальной XML сохраняются):
+// выпавшему <set>/<level> — state="playable"; в режиме «Только этот уровень» остальным — state="locked";
+// time/minquota меняются только у выпавшего <level> и только если такие атрибуты уже есть в XML.
+static bool patchLeveldataDoc(wstring& doc, const ChallengeLevelPatch& patch, wstring& note) {
+    std::vector<CxlTag> tags = cxlScanTags(doc);
+    int firstTarget = -1;
+    for (size_t k = 0; k < tags.size(); k++) {
+        if (!tags[k].isSet && _wcsicmp(tags[k].name.c_str(), patch.levelName.c_str()) == 0) { firstTarget = (int)k; break; }
+    }
+    if (firstTarget < 0) { note = L"в leveldata.xml не найден уровень «" + patch.levelName + L"»"; return false; }
+    int targetSet = tags[firstTarget].enclosingSet;
+    if (targetSet < 0) { note = L"уровень «" + patch.levelName + L"» вне тега <set>"; return false; }
+    struct Edit { size_t start, end; wstring text; };
+    std::vector<Edit> edits;
+    bool timeApplied = false, quotaApplied = false;
+    int lockedLevels = 0;
+    for (size_t k = 0; k < tags.size(); k++) {
+        const CxlTag& t = tags[k];
+        wstring orig = doc.substr(t.start, t.end - t.start);
+        wstring nt = orig;
+        if (t.isSet) {
+            if ((int)k == targetSet) nt = cxlSetAttr(nt, L"state", L"playable", false);
+            else if (patch.onlyThisLevel) nt = cxlSetAttr(nt, L"state", L"locked", false);
+        } else {
+            bool isTarget = (_wcsicmp(t.name.c_str(), patch.levelName.c_str()) == 0);
+            if (isTarget) {
+                nt = cxlSetAttr(nt, L"state", L"playable", false);
+                if (patch.setTime) {
+                    wstring before = nt;
+                    nt = cxlSetAttr(nt, L"time", std::to_wstring(CHALLENGE_TIME_LIMIT), true);
+                    if (nt != before) timeApplied = true;
+                }
+                if (patch.setMinQuota) {
+                    wstring before = nt;
+                    nt = cxlSetAttr(nt, L"minquota", std::to_wstring(CHALLENGE_MIN_QUOTA), true);
+                    if (nt != before) quotaApplied = true;
+                }
+            } else if (patch.onlyThisLevel) {
+                nt = cxlSetAttr(nt, L"state", L"locked", false);
+                if (nt != orig) lockedLevels++;
+            }
+        }
+        if (nt != orig) edits.push_back({ t.start, t.end, nt });
+    }
+    for (auto it = edits.rbegin(); it != edits.rend(); ++it) doc.replace(it->start, it->end - it->start, it->text);
+    note = L"level «" + patch.levelName + L"» → state=\"playable\"";
+    if (patch.onlyThisLevel) note += L", остальные уровни/сеты → locked (" + std::to_wstring(lockedLevels) + L")";
+    if (patch.setTime && timeApplied) note += L", time=" + std::to_wstring(CHALLENGE_TIME_LIMIT);
+    if (patch.setMinQuota && quotaApplied) note += L", minquota=" + std::to_wstring(CHALLENGE_MIN_QUOTA);
+    return true;
+}
+// Чтение leveldata.xml из gamedata.bnd профиля (только чтение, файлы не меняются).
+static bool readProfileLeveldata(const Profile& p, wstring& docOut) {
+    wstring bndPath = profileDataDir(p) + L"\\gamedata.bnd";
+    std::string bytes;
+    if (!readAllBytes(bndPath, bytes)) return false;
+    std::vector<ZipEntryInfo> entries;
+    if (!parseZipEntries(bytes, entries)) return false;
+    for (auto& e : entries) {
+        wstring wname(e.name.begin(), e.name.end());
+        if (lower(baseName(wname)) == L"leveldata.xml") {
+            std::string data;
+            if (!extractZipEntryData(bytes, e, data)) return false;
+            docOut = decodeXmlBytes(data);
+            return !docOut.empty();
+        }
+    }
+    return false;
+}
+// Уровни из leveldata.xml в порядке документа, кроме обучающих (set tutorial / tutorial_*).
+static std::vector<wstring> leveldataNonTutorialLevels(const wstring& doc) {
+    std::vector<CxlTag> tags = cxlScanTags(doc);
+    std::vector<wstring> out;
+    for (auto& t : tags) {
+        if (t.isSet || t.name.empty()) continue;
+        wstring setLow;
+        if (t.enclosingSet >= 0 && (size_t)t.enclosingSet < tags.size()) setLow = lower(tags[t.enclosingSet].name);
+        if (setLow == L"tutorial") continue;
+        if (lower(t.name).rfind(L"tutorial_", 0) == 0) continue;
+        bool dup = false;
+        for (auto& x : out) if (_wcsicmp(x.c_str(), t.name.c_str()) == 0) { dup = true; break; }
+        if (!dup) out.push_back(t.name);
+    }
+    return out;
+}
+// Имя уровня для эпизода epIndex: явная карта КДС1, иначе позиционный фолбэк (КДС2/моды).
+static wstring challengeTargetLevel(const Profile& p, int epIndex) {
+    wstring doc;
+    if (!readProfileLeveldata(p, doc)) return L"";
+    std::vector<wstring> names = leveldataNonTutorialLevels(doc);
+    if (p.part != 2 && epIndex >= 0 && epIndex < 14) {
+        const wchar_t* explicitName = CHALLENGE_LEVELS_KDS1[epIndex];
+        for (auto& lv : names) if (_wcsicmp(lv.c_str(), explicitName) == 0) return lv;
+    }
+    if (epIndex >= 0 && epIndex < (int)names.size()) return names[epIndex];
+    return L"";
+}
+// Имя уровня из лога → эпизод EPISODES1/EPISODES2 (для оверлея авто-спидрана).
+static bool episodeFromLevelName(const wstring& levelName, int part, int& epIndexOut, wstring& displayOut) {
+    if (levelName.empty()) return false;
+    for (int i = 0; i < 14; i++) {
+        if (_wcsicmp(levelName.c_str(), CHALLENGE_LEVELS_KDS1[i]) == 0) {
+            epIndexOut = i;
+            const Episode* eps = (part == 2) ? EPISODES2 : EPISODES1;
+            displayOut = wstring(eps[i].code) + L" " + eps[i].name;
+            return true;
+        }
+    }
+    return false;
+}
+// Сборка gamedata.bnd из оригинала (.orig) с мутаторами objects/level и/или временной правкой leveldata.xml.
+// Оригинал всегда читается из backups\mutators\<key>\gamedata.bnd.orig (без компаундинга).
+static bool applyMutatorsEx(const Profile& p, double woodyF, double neighF, double angryF,
+                            const ChallengeLevelPatch* lvlPatch, wstring& report) {
     wstring dataDir = profileDataDir(p);
     wstring bndPath = dataDir + L"\\gamedata.bnd";
     std::string curBytes;
@@ -3118,6 +3396,7 @@ bool applyMutators(const Profile& p, double woodyF, double neighF, double angryF
     if (!parseZipEntries(srcBytes, entries)) { report = L"gamedata.bnd не читается как ZIP."; return false; }
     std::vector<ZipOutEntry> outEntries;
     int changed = 0;
+    wstring lvlNote;
     for (auto& e : entries) {
         std::string data;
         if (!extractZipEntryData(srcBytes, e, data)) { report = L"Не удалось распаковать запись " + wstring(e.name.begin(), e.name.end()); return false; }
@@ -3125,6 +3404,7 @@ bool applyMutators(const Profile& p, double woodyF, double neighF, double angryF
         wstring low = lower(wname);
         bool isObjects = low.find(L"objects.xml") != wstring::npos;
         bool isLevel = baseName(wname) == L"level.xml";
+        bool isLevelData = lower(baseName(wname)) == L"leveldata.xml";
         bool touched = false;
         if (isObjects && (woodyF != 1.0 || neighF != 1.0)) {
             wstring doc = decodeXmlBytes(data);
@@ -3141,17 +3421,28 @@ bool applyMutators(const Profile& p, double woodyF, double neighF, double angryF
                 std::string enc;
                 if (encodeLikeOriginal(data, doc, enc)) { data = enc; touched = true; }
             }
+        } else if (isLevelData && lvlPatch) {
+            wstring doc = decodeXmlBytes(data);
+            wstring note;
+            if (!patchLeveldataDoc(doc, *lvlPatch, note)) { report = L"leveldata.xml: " + note; return false; }
+            std::string enc;
+            if (!encodeLikeOriginal(data, doc, enc)) { report = L"leveldata.xml: неподдерживаемая кодировка"; return false; }
+            if (enc != data) { data = enc; touched = true; lvlNote = note; }
         }
         if (touched) changed++;
         outEntries.push_back({e.name, data});
     }
-    if (changed == 0) { report = L"Не нашёл generic/objects.xml / level_*/level.xml внутри gamedata.bnd."; return false; }
+    if (changed == 0) { report = L"Не нашёл generic/objects.xml / level_*/level.xml / leveldata.xml внутри gamedata.bnd."; return false; }
     std::string packed;
     if (!buildZipStore(outEntries, packed)) { report = L"Ошибка сборки архива."; return false; }
     SetFileAttributesW(bndPath.c_str(), FILE_ATTRIBUTE_NORMAL);
     if (!writeAllBytes(bndPath, packed)) { report = L"Не удалось записать gamedata.bnd (файл занят игрой?)"; return false; }
-    report = L"Мутаторы применены к файлам: " + std::to_wstring(changed) + L". Оригинал: backups\\mutators\\…\\gamedata.bnd.orig";
+    report = L"Применено к файлам: " + std::to_wstring(changed) + L". Оригинал: backups\\mutators\\…\\gamedata.bnd.orig";
+    if (!lvlNote.empty()) report += L"\r\nleveldata.xml: " + lvlNote;
     return true;
+}
+bool applyMutators(const Profile& p, double woodyF, double neighF, double angryF, wstring& report) {
+    return applyMutatorsEx(p, woodyF, neighF, angryF, nullptr, report);
 }
 // ----------------------------- диагностика файлов сборки -----------------------------
 static HWND g_fcDlg = nullptr;
@@ -3892,8 +4183,9 @@ static bool rollbackPendingChallenge() {
 static void offerPendingRollback() {
     if (!g_srPendingRollback) return;
     wstring bakPath = g_appDir + L"\\backups\\mutators\\" + profileKey(g_srChallengeProfileDir) + L"\\gamedata.bnd.orig";
+    HWND owner = (g_main && IsWindow(g_main)) ? g_main : nullptr; // поверх main, даже если включён «Поверх окон»
     if (!fileExists(bakPath)) {
-        MessageBoxW(nullptr, L"Отмечен откат временного мутатора, но бэкап gamedata.bnd.orig не найден.\r\n"
+        MessageBoxW(owner, L"Отмечен откат временного мутатора, но бэкап gamedata.bnd.orig не найден.\r\n"
                             L"gamedata.bnd оставлен как есть.",
                     L"Откат мутатора", MB_OK | MB_ICONWARNING);
         g_srPendingRollback = false;
@@ -3901,7 +4193,7 @@ static void offerPendingRollback() {
         saveData();
         return;
     }
-    if (MessageBoxW(nullptr, L"Временный мутатор из прошлого забега ещё не откачен.\r\n\r\n"
+    if (MessageBoxW(owner, L"Временный мутатор из прошлого забега ещё не откачен.\r\n\r\n"
                         L"Откатить gamedata.bnd из бэкапа?",
                     L"Откат мутатора", MB_YESNO | MB_ICONQUESTION) == IDYES)
         rollbackPendingChallenge();
@@ -4051,6 +4343,7 @@ static void srFinishSavePB(HWND hwnd) {
         msg += L"Первый PB сохранён.";
     }
     MessageBoxW(hwnd, msg.c_str(), L"Спидран — финиш", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    srTrace(L"srFinishSavePB elapsedMs=" + std::to_wstring(elapsed) + L" category=" + std::to_wstring(g_srCategory) + (isNewRecord ? L" newPB=1" : L" newPB=0"));
 }
 
 LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4220,14 +4513,19 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         wstring timerText = fmtSR(elapsed);
         wstring statusText;
         if (g_srRunning && g_srPaused) statusText = (elapsed == 0) ? L"ГОТОВ" : L"ПАУЗА";
+        // авто-спидран по GameLogicLog##.xml: короткая метка в строке 1, название эпизода — в строке 2
+        else if (g_srRunning && !g_gl.episodeDisplay.empty()) statusText = L"АВТО";
         // NEW PB мигание
         bool showNewPB = g_srNewPBFlash && (GetTickCount64() - g_srFlashTick < 3000) && ((GetTickCount64() / 300) % 2 == 0);
 
         int pad = (std::max)(4, H / 10);
-        int line1Top = (std::max)(2, H / 16);
-        int line1Bottom = line1Top + (int)lrintf(H * 0.56f);
-        int line2Top = line1Bottom - 1;
-        int line2Bottom = overlayLayoutButtons(hwnd, W, H); // место под кнопки снизу
+        // Геометрия двух строк над кнопками: строка 1 — таймер+статус, строка 2 — эпизод/PB/дельта.
+        // Раньше line2Top == line2Bottom (нулевая высота) и вторая строка (название эпизода, PB, дельта) не рисовалась.
+        int line2Bottom = overlayLayoutButtons(hwnd, W, H) + (std::max)(2, H / 22); // место под кнопки снизу
+        int line2H = (std::max)(11, H * 3 / 14);
+        int line2Top = line2Bottom - line2H;
+        int line1Top = (std::max)(1, H / 32);
+        int line1Bottom = line2Top + 1;
 
         HFONT fTimer = g_ovFontTimer ? g_ovFontTimer : g_fontBold;
         HFONT fSmall = g_ovFontSmall ? g_ovFontSmall : g_font;
@@ -4251,10 +4549,12 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SelectObject(hdc, fSmall);
             SetTextColor(hdc, RGB(205, 200, 190));
             RECT rS{ startX + szTimer.cx + gap, line1Top, W - pad, line1Bottom };
-            DrawTextW(hdc, statusText.c_str(), -1, &rS, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            DrawTextW(hdc, statusText.c_str(), -1, &rS, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
 
         wstring pbText = g_srPBms > 0 ? (L"PB " + srCategoryName(g_srCategory) + L" " + fmtSR((unsigned long long)g_srPBms)) : L"PB —";
+        // в авто-режиме слева во второй строке — понятное русское название эпизода (целиком), иначе строка PB
+        wstring leftText = !g_gl.episodeDisplay.empty() ? g_gl.episodeDisplay : pbText;
         wstring rightText;
         COLORREF rightCol = RGB(205, 200, 190);
         if (showNewPB) {
@@ -4276,11 +4576,11 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTextColor(hdc, RGB(200, 200, 200));
         if (rightText.empty()) {
             RECT r2{ pad, line2Top, W - pad, line2Bottom };
-            DrawTextW(hdc, pbText.c_str(), -1, &r2, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(hdc, leftText.c_str(), -1, &r2, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         } else {
             int rightX = (std::max)(pad, W - pad - (int)szRight.cx);
             RECT r2{ pad, line2Top, (std::max)(pad + 8, rightX - 4), line2Bottom };
-            DrawTextW(hdc, pbText.c_str(), -1, &r2, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(hdc, leftText.c_str(), -1, &r2, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             SetTextColor(hdc, rightCol);
             RECT rR{ rightX, line2Top, W - pad + 2, line2Bottom };
             DrawTextW(hdc, rightText.c_str(), -1, &rR, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -4319,13 +4619,17 @@ void srArm() {
         overlayKeepTopMost();
         InvalidateRect(g_overlay, nullptr, FALSE);
     }
+    srTrace(L"srArm");
 }
 void srFinish() {
+    // ВАЖНО: завершение сессии/закрытие игры НЕ сохраняет PB (PB — только по явному F8 / кнопке PB).
     g_srRunning = false;
     g_srPaused = false;
     g_srAccumMs = 0;
     g_srStartTick = 0;
+    g_gl.episodeDisplay.clear();
     if (g_overlay) ShowWindow(g_overlay, SW_HIDE);
+    srTrace(L"srFinish pbSaved=no");
 }
 // F9: старт с 00:00.0 / пауза / продолжение после паузы
 void srTogglePause() {
@@ -4341,6 +4645,212 @@ void srResetByHotkey() {
     g_srStartTick = 0;
     g_srPaused = true;
     if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
+}
+
+// ----------------------------- авто-спидран по GameLogicLog##.xml -----------------------------
+// Разведка на диске (Documents\JoWooD\*, OneDrive\Documents\JoWooD\*): найден реальный лог
+// OneDrive\Documents\JoWooD\NFH1\GameLogicLog00.xml (уровень tutorial_2). Реальные теги в нём:
+//   <level value="tutorial_2" seed="31694484"/>, <time value="N"/> (тики) и игровые сообщения
+//   (AddIconMsg/AddActionMsg/AddHotSpotMsg/CreateGLObjMsg/StartLevelMsg/...);
+// тегов победы/поражения/конца уровня/поимки соседом в логе НЕТ — поэтому они НЕ выдумываются:
+//   • авто-старт таймера — по реальному тегу старта уровня <level value="..." .../> в НОВОМ логе;
+//   • при появлении следующего нового GameLogicLog##.xml (или нового <level value=...>) — авто-сброс/сплит;
+//   • финиш и запись PB — только вручную: F8 / кнопка PB (и НЕ в srFinish() при закрытии игры).
+// Никакого ReadProcessMemory/DLL-инжекта: только чтение хвоста файла-лога раз в ~250 мс с сохранением позиции.
+static void srStartAuto(const wstring& episodeDisplay, int category, bool split) {
+    if (!g.developerMode || !g.speedrunEnabled) return;
+    if (category >= 2) { g_srCategory = category; srLoadPB(); } // PB по эпизоду
+    g_srRunning = true;
+    g_srPaused = false;
+    g_srAccumMs = 0;
+    g_srStartTick = GetTickCount64();
+    g_srNewPBFlash = false;
+    g_gl.episodeDisplay = episodeDisplay;
+    g_gl.autoStarted = true;
+    if (g_overlay) {
+        overlayEnsureVisible();
+        ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
+        overlayKeepTopMost();
+        InvalidateRect(g_overlay, nullptr, FALSE);
+    }
+    wchar_t catBuf[16]; swprintf_s(catBuf, L"%d", g_srCategory);
+    srTrace(wstring(split ? L"split-auto-start" : L"auto-start") + L" episode=\"" + episodeDisplay + L"\" category=" + catBuf);
+}
+// Разбор строки лога: ищем реальный тег старта уровня <level ... value="X" .../>.
+static bool glogExtractLevelValue(const std::string& line, wstring& levelOut) {
+    size_t pos = 0;
+    while ((pos = line.find("<level", pos)) != std::string::npos) {
+        size_t after = pos + 6;
+        if (after >= line.size()) return false;
+        char c = line[after];
+        if (c != ' ' && c != '\t' && c != '>' && c != '/') { pos = after; continue; } // напр. <leveldata>
+        size_t gt = line.find('>', pos);
+        std::string seg = (gt == std::string::npos) ? line.substr(pos) : line.substr(pos, gt - pos + 1);
+        size_t v = seg.find("value=");
+        if (v == std::string::npos) { pos = after; continue; }
+        size_t q = v + 6;
+        while (q < seg.size() && (seg[q] == ' ' || seg[q] == '\t')) q++;
+        if (q >= seg.size() || (seg[q] != '"' && seg[q] != '\'')) { pos = after; continue; }
+        char quote = seg[q++];
+        size_t qe = seg.find(quote, q);
+        if (qe == std::string::npos || qe == q) { pos = after; continue; }
+        std::string val = seg.substr(q, qe - q);
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, val.c_str(), (int)val.size(), nullptr, 0);
+        UINT cp = CP_UTF8;
+        if (n <= 0) { cp = CP_ACP; n = MultiByteToWideChar(cp, 0, val.c_str(), (int)val.size(), nullptr, 0); }
+        if (n <= 0) return false;
+        levelOut.assign((size_t)n, L'\0');
+        MultiByteToWideChar(cp, 0, val.c_str(), (int)val.size(), levelOut.data(), n);
+        return !levelOut.empty();
+    }
+    return false;
+}
+static void glogStartLevel(const wstring& levelValue) {
+    Profile* p = activeProfile();
+    int part = p ? p->part : 1;
+    int ei = -1; wstring display;
+    if (episodeFromLevelName(levelValue, part, ei, display)) {
+        // известный уровень КДС1 → русское название эпизода из EPISODES1/EPISODES2 и PB по эпизоду (ei+2)
+    } else {
+        display = levelValue; // честно: неизвестный уровень показываем как есть, без выдуманного названия
+    }
+    bool split = g_gl.autoStarted;
+    srStartAuto(display, (ei >= 0) ? (ei + 2) : -1, split);
+    g_gl.startedForCurrent = true;
+    g_gl.currentLevel = levelValue;
+}
+static void glogPoll() {
+    if (!g_gl.active) return;
+    if (!g_srRunning) return; // спидран-сессия не активна (или уже завершена вручную по F8)
+    // 1) новый GameLogicLog*.xml, которого не было в снэпшоте перед запуском игры
+    wstring newFull; FILETIME newTime{};
+    for (auto& dir : g_gl.dirs) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE hf = FindFirstFileW((dir + L"\\GameLogicLog*.xml").c_str(), &fd);
+        if (hf == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            wstring full = dir + L"\\" + fd.cFileName;
+            wstring key = lower(full);
+            bool known = false;
+            for (auto& k : g_gl.known) if (k == key) { known = true; break; }
+            if (known) continue;
+            if (newFull.empty() || CompareFileTime(&fd.ftLastWriteTime, &newTime) > 0) {
+                newFull = full;
+                newTime = fd.ftLastWriteTime;
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    if (!newFull.empty()) {
+        g_gl.known.push_back(lower(newFull));
+        g_gl.currentFile = newFull;
+        g_gl.readPos = 0;
+        g_gl.carry.clear();
+        g_gl.startedForCurrent = false;
+        g_gl.currentLevel.clear();
+        srTrace(L"glog-new-file \"" + baseName(newFull) + L"\"");
+    }
+    if (g_gl.currentFile.empty()) return;
+    // 2) читаем только новый хвост текущего лога (позиция чтения сохраняется, не больше 64 КБ за тик)
+    HANDLE h = CreateFileW(g_gl.currentFile.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz)) { CloseHandle(h); return; }
+    unsigned long long size = (unsigned long long)sz.QuadPart;
+    if (size < g_gl.readPos) { g_gl.readPos = 0; g_gl.carry.clear(); } // файл перезаписан
+    if (size == g_gl.readPos) { CloseHandle(h); return; }
+    unsigned long long toRead = size - g_gl.readPos;
+    if (toRead > 65536) toRead = 65536;
+    LARGE_INTEGER pos{}; pos.QuadPart = (LONGLONG)g_gl.readPos;
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) { CloseHandle(h); return; }
+    std::string chunk((size_t)toRead, '\0');
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, &chunk[0], (DWORD)toRead, &rd, nullptr);
+    CloseHandle(h);
+    if (!ok || rd == 0) return;
+    g_gl.readPos += rd;
+    chunk.resize(rd);
+    // 3) построчный разбор: ищем <level value="..." .../> (только реальный тег старта)
+    std::string buf = g_gl.carry + chunk;
+    g_gl.carry.clear();
+    size_t start = 0;
+    while (true) {
+        size_t nl = buf.find('\n', start);
+        if (nl == std::string::npos) {
+            if (buf.size() > start) g_gl.carry = buf.substr(start); // недописанная строка — до следующего тика
+            break;
+        }
+        std::string line = buf.substr(start, nl - start);
+        start = nl + 1;
+        wstring lvl;
+        if (!glogExtractLevelValue(line, lvl)) continue;
+        if (!g_gl.startedForCurrent) {
+            glogStartLevel(lvl);
+        } else if (_wcsicmp(lvl.c_str(), g_gl.currentLevel.c_str()) != 0) {
+            // тот же лог сообщил о другом уровне — считаем это новым сплитом/забегом
+            glogStartLevel(lvl);
+        }
+    }
+    if (g_gl.carry.size() > 8192) g_gl.carry.clear();
+}
+// Перед запуском game.exe (dev mode + speedrun + классика): снэпшот старых логов и временный loggamelogic="true".
+static void glogAutoPrepare(const Profile& p) {
+    if (g_gl.active) return;
+    if (!g.developerMode || !g.speedrunEnabled || isUnityProfile(p)) return;
+    wstring folder = resolveSaveFolder(p);
+    if (folder.empty()) folder = (p.part == 2) ? L"NFH2" : L"NFH1";
+    wstring saveDir = documentsDir() + L"\\JoWooD\\" + folder;
+    wstring exeDir = parentDir(p.dir + L"\\" + p.exeRel);
+    g_gl = GameLogWatch{};
+    g_gl.dirs.push_back(saveDir);
+    if (!exeDir.empty() && _wcsicmp(exeDir.c_str(), saveDir.c_str()) != 0) g_gl.dirs.push_back(exeDir);
+    // снэпшот уже существующих GameLogicLog*.xml: старые логи игнорируются (нельзя путать с новым забегом)
+    for (auto& dir : g_gl.dirs) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE hf = FindFirstFileW((dir + L"\\GameLogicLog*.xml").c_str(), &fd);
+        if (hf == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            g_gl.known.push_back(lower(dir + L"\\" + fd.cFileName));
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    // при необходимости временно включаем loggamelogic="true" в gameoptions.xml (исходные байты вернём в finishSession)
+    wstring optPath = saveDir + L"\\gameoptions.xml";
+    std::string optRaw;
+    if (readAllBytes(optPath, optRaw)) {
+        wstring doc = decodeXmlBytes(optRaw);
+        if (_wcsicmp(getAttrW(doc, L"system", L"loggamelogic").c_str(), L"true") != 0) {
+            wstring newDoc = setAttrW(doc, L"system", L"loggamelogic", L"true");
+            std::string enc;
+            if (newDoc != doc && encodeLikeOriginal(optRaw, newDoc, enc)) {
+                SetFileAttributesW(optPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (writeAllBytes(optPath, enc)) {
+                    g_gl.optChanged = true;
+                    g_gl.optPath = optPath;
+                    g_gl.optOrigBytes = optRaw;
+                }
+            }
+        }
+    }
+    g_gl.active = true;
+    if (g_main) SetTimer(g_main, TIMER_GLOG, 250, nullptr);
+    srTrace(L"glog-prepare dir=\"" + saveDir + L"\" known=" + std::to_wstring(g_gl.known.size()) + L" optChanged=" + (g_gl.optChanged ? L"1" : L"0"));
+}
+// Остановить авто-спидран и вернуть gameoptions.xml (loggamelogic) байт-в-байт как было до запуска игры.
+static void glogAutoStop() {
+    if (g_main) KillTimer(g_main, TIMER_GLOG);
+    bool was = g_gl.active;
+    if (g_gl.optChanged && !g_gl.optPath.empty() && !g_gl.optOrigBytes.empty()) {
+        SetFileAttributesW(g_gl.optPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        bool ok = writeAllBytes(g_gl.optPath, g_gl.optOrigBytes);
+        srTrace(wstring(L"glog-restore-opt ok=") + (ok ? L"1" : L"0"));
+    }
+    g_gl = GameLogWatch{};
+    if (was) srTrace(L"glog-stop");
 }
 
 void loadGameOptionsUi() {
@@ -6970,6 +7480,7 @@ void finishSession(bool terminate) {
             lf.write(u8.data(), (std::streamsize)u8.size());
         }
     }
+    glogAutoStop(); // авто-спидран: остановить опрос GameLogicLog##.xml и вернуть gameoptions.xml (loggamelogic)
     srFinish();
     // авто-откат временного мутатора челленджа после выхода из игры (кнопкой или закрытием окна).
     // Проверяем сам флаг + папку челленджа, а не только текущий активный профиль,
@@ -7011,6 +7522,8 @@ void togglePlay() {
         wstring res = applyResolutionFor(*p);
         if (g_resStatus) SetWindowTextW(g_resStatus, res.c_str());
     }
+    // Авто-спидран по GameLogicLog##.xml (dev mode + speedrun + классика): снэпшот логов и временный loggamelogic=true
+    if (g.developerMode && g.speedrunEnabled && !isUnityProfile(*p)) glogAutoPrepare(*p);
     STARTUPINFOW si{}; si.cb = sizeof(si);
     wstring cmd = L"\"" + full + L"\"";
     if (isUnityProfile(*p) && p->unityBorderless)
@@ -7021,6 +7534,7 @@ void togglePlay() {
     if (exeWorkDir.empty()) exeWorkDir = p->dir;
     if (!CreateProcessW(full.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
                         exeWorkDir.c_str(), &si, &g_proc)) {
+        glogAutoStop(); // запуск не удался — вернуть gameoptions.xml (loggamelogic) как было
         MessageBoxW(g_main, L"Не удалось запустить игру. Попробуй режим совместимости Windows XP ниже\r\n"
                             L"или запуск от администратора (флаги выше применяются к этому exe).",
                     L"Ошибка запуска", MB_OK | MB_ICONERROR);
@@ -8333,6 +8847,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == 102) srFinishSavePB(g_main); // F8: финиш + сохранить PB
         return 0;
     case WM_TIMER:
+        if (wp == TIMER_GLOG) { glogPoll(); return 0; }
         if (wp == TIMER_ACH_SHOW) {
             KillTimer(g_main, TIMER_ACH_SHOW);
             g_achShowTimer = 0;
@@ -8538,13 +9053,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RegisterHotKey(hwnd, 100, 0, VK_F9);
                 RegisterHotKey(hwnd, 101, 0, VK_F10);
                 RegisterHotKey(hwnd, 102, 0, VK_F8); // F8: финиш + сохранить PB
-                if (g_playing) srArm();
+                if (g_playing) {
+                    if (Profile* ap = activeProfile()) glogAutoPrepare(*ap);
+                    srArm();
+                }
             }
             if (!g.developerMode) {
-                // выключаем спидраны: снимаем хоткеи, закрываем оверлей
+                // выключаем спидраны: снимаем хоткеи, закрываем оверлей, останавливаем авто-спидран
                 UnregisterHotKey(hwnd, 100);
                 UnregisterHotKey(hwnd, 101);
                 UnregisterHotKey(hwnd, 102);
+                glogAutoStop();
                 srFinish();
             }
             if (g.developerMode) achMarkEvent(EV_DEV);
@@ -8615,11 +9134,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RegisterHotKey(hwnd, 100, 0, VK_F9);
                 RegisterHotKey(hwnd, 101, 0, VK_F10);
                 RegisterHotKey(hwnd, 102, 0, VK_F8); // F8: финиш + сохранить PB
-                if (g_playing) srArm();
+                if (g_playing) {
+                    if (Profile* ap = activeProfile()) glogAutoPrepare(*ap);
+                    srArm();
+                }
             } else {
                 UnregisterHotKey(hwnd, 100);
                 UnregisterHotKey(hwnd, 101);
                 UnregisterHotKey(hwnd, 102);
+                glogAutoStop();
                 srFinish();
             }
             return 0;
@@ -8999,10 +9522,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             srand((unsigned)GetTickCount());
             int pi = pool.size() == 1 ? pool[0] : pool[rand() % pool.size()];
+            // Тестовые хуки песочницы (в обычной работе переменные окружения не заданы → обычный случайный выбор)
+            {
+                wstring v = envW(L"KDS_CHALLENGE_FORCE_PROFILE");
+                if (!v.empty()) {
+                    int fp = _wtoi(v.c_str());
+                    if (fp >= 0 && fp < (int)g.profiles.size()) pi = fp;
+                }
+            }
             Profile& pr = g.profiles[pi];
             int cnt = pr.part == 3 ? 28 : 14;
             const Episode* eps = pr.part == 3 ? EPISODES3 : (pr.part == 2 ? EPISODES2 : EPISODES1);
             int ei = rand() % cnt;
+            { wstring v = envW(L"KDS_CHALLENGE_FORCE_EPISODE"); if (!v.empty()) { int fe = _wtoi(v.c_str()); if (fe >= 0 && fe < cnt) ei = fe; } }
 
             // Расширенный пул условий
             static const wchar_t* CONDITIONS[] = {
@@ -9027,66 +9559,117 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (mc == 0) { mutWf = 1.25; mutName = MUT_CONDITIONS[0]; }
                 else { mutAngryF = 1.5; mutName = MUT_CONDITIONS[1]; }
             }
-
-            wstring conditionText;
-            if (mutChallenge) {
-                conditionText = L"Мутатор: «" + mutName + L"»";
-            } else {
-                conditionText = CONDITIONS[rand() % 8];
+            int condIdx = rand() % 8;
+            {
+                wstring v = envW(L"KDS_CHALLENGE_FORCE_COND");
+                if (!v.empty()) { int fc = _wtoi(v.c_str()); if (fc >= 0 && fc < 8) condIdx = fc; }
+                v = envW(L"KDS_CHALLENGE_FORCE_MUT");
+                if (!v.empty()) {
+                    int fm = _wtoi(v.c_str());
+                    if (fm == 0) { mutChallenge = false; mutWf = mutNf = mutAngryF = 1.0; mutName.clear(); }
+                    else if (fm == 1) { mutChallenge = true; mutWf = 1.25; mutNf = 1.0; mutAngryF = 1.0; mutName = L"Сосед ×1.25"; }
+                    else if (fm == 2) { mutChallenge = true; mutWf = 1.0; mutNf = 1.0; mutAngryF = 1.5; mutName = L"Ускоренная злость"; }
+                }
             }
+
+            // Подготовка уровня в leveldata.xml — только для классики (Unity не трогаем: там нет .bnd)
+            wstring targetLevel;
+            bool levelPrepPossible = false;
+            if (!isUnityProfile(pr)) {
+                targetLevel = challengeTargetLevel(pr, ei);
+                levelPrepPossible = !targetLevel.empty();
+            }
+            // Условия на время/рейтинг → безопасная правка существующих атрибутов time/minquota у выпавшего <level>
+            bool condTime = (condIdx == 3 || condIdx == 5);                  // «Спидран…» (+ «золотой финал»)
+            bool condRating = (condIdx == 0 || condIdx == 5 || condIdx == 7); // рейтинговые условия
+
+            wstring conditionText = mutChallenge ? (L"Мутатор: «" + mutName + L"»") : wstring(CONDITIONS[condIdx]);
 
             // Сообщение о челлендже
             wstring msg = L"🎲 Случайный челлендж:\r\n\r\nСборка: " + pr.name +
                           L"\r\nЭпизод: " + eps[ei].code + L" «" + eps[ei].name + L"»" +
                           L"\r\nУсловие: " + conditionText;
+            if (!isUnityProfile(pr)) {
+                if (levelPrepPossible) {
+                    msg += L"\r\n\r\n📂 Подготовка уровня: игра откроется в меню с подготовленным эпизодом «" +
+                           wstring(eps[ei].code) + L" " + eps[ei].name + L"» (" + targetLevel + L").\r\n"
+                           L"leveldata.xml внутри gamedata.bnd будет временно изменён (state=\"playable\"), после выхода из игры — автоматический откат из бэкапа.";
+                    if (condTime) msg += L"\r\n⏱ Лимит времени: 120 с (time=\"" + std::to_wstring(CHALLENGE_TIME_LIMIT) + L"\")";
+                    if (condRating) msg += L"\r\n⭐ Порог рейтинга: 80% (minquota=\"" + std::to_wstring(CHALLENGE_MIN_QUOTA) + L"\")";
+                } else {
+                    msg += L"\r\n\r\nℹ️ leveldata.xml или этот эпизод не найдены в gamedata.bnd — уровень не будет подготовлен, запуск как обычно.";
+                }
+            }
             if (mutChallenge) {
                 msg += L"\r\n\r\n⚠️ Мутатор будет временно применён к gamedata.bnd";
                 msg += L" и автоматически откачен после выхода из игры.";
             }
             msg += L"\r\n\r\nЗапустить эту сборку сейчас?";
 
-            UINT msgType = mutChallenge ? MB_YESNO | MB_ICONWARNING : MB_YESNO | MB_ICONQUESTION;
-            if (MessageBoxW(hwnd, msg.c_str(), L"Случайный челлендж", msgType) == IDYES) {
-                if (mutChallenge) {
-                    // Подтверждение применения мутатора
-                    wstring confirmMsg = L"Подтвердите применение мутатора «" + mutName + L"»:\r\n\r\n"
-                                         L"Сборка: " + pr.name + L"\r\n"
-                                         L"Эпизод: " + eps[ei].code + L" «" + eps[ei].name + L"»\r\n\r\n"
-                                         L"Оригинальный gamedata.bnd будет забэкапирован в backups\\mutators\\ и "
-                                         L"автоматически восстановлен после выхода из игры.\r\n"
-                                         L"Применить и запустить?";
-                    if (MessageBoxW(hwnd, confirmMsg.c_str(), L"Мутатор-челлендж", MB_YESNO | MB_ICONWARNING) == IDNO) {
-                        return 0;
-                    }
-                    // Проверяем, можно ли сделать бэкап
-                    wstring dataDir = profileDataDir(pr);
-                    wstring gamedataPath = dataDir + L"\\gamedata.bnd";
-                    if (!fileExists(gamedataPath)) {
-                        MessageBoxW(hwnd, L"gamedata.bnd не найден в папке data этой сборки.\r\n"
-                                            L"Мутатор-челлендж невозможен.", L"Мутатор-челлендж", MB_OK | MB_ICONERROR);
-                        return 0;
-                    }
-                    // Применяем мутатор (applyMutators сам делает бэкап gamedata.bnd.orig)
-                    wstring report;
-                    if (!applyMutators(pr, mutWf, mutNf, mutAngryF, report)) {
-                        MessageBoxW(hwnd, (L"Не удалось применить мутатор:\r\n" + report).c_str(),
-                                    L"Мутатор-челлендж", MB_OK | MB_ICONERROR);
-                        return 0;
-                    }
-                    g_srPendingRollback = true;
-                    g_srChallengeProfileDir = pr.dir;
-                    saveData();
+            UINT msgType = (mutChallenge || levelPrepPossible) ? MB_YESNO | MB_ICONWARNING : MB_YESNO | MB_ICONQUESTION;
+            if (MessageBoxW(hwnd, msg.c_str(), L"Случайный челлендж", msgType) != IDYES) return 0;
+
+            if (mutChallenge) {
+                // Подтверждение применения мутатора
+                wstring confirmMsg = L"Подтвердите применение мутатора «" + mutName + L"»:\r\n\r\n"
+                                     L"Сборка: " + pr.name + L"\r\n"
+                                     L"Эпизод: " + eps[ei].code + L" «" + eps[ei].name + L"»\r\n\r\n"
+                                     L"Оригинальный gamedata.bnd будет забэкапирован в backups\\mutators\\ и "
+                                     L"автоматически восстановлен после выхода из игры.\r\n"
+                                     L"Применить и запустить?";
+                if (MessageBoxW(hwnd, confirmMsg.c_str(), L"Мутатор-челлендж", MB_YESNO | MB_ICONWARNING) == IDNO) {
+                    return 0;
                 }
-                g_achHoldPopup = true;
-                g.activeProfile = pi;
-                saveData();
-                refreshAllLists();
-                g_achHoldPopup = false;
-                togglePlay();
-                // g_playing уже true (если запуск удался) — события уйдут в очередь до конца сессии
-                if (mutChallenge) achMarkEvent(EV_MUTATOR);
-                achMarkEvent(EV_CHALLENGE);
+                wstring dataDir = profileDataDir(pr);
+                wstring gamedataPath = dataDir + L"\\gamedata.bnd";
+                if (!fileExists(gamedataPath)) {
+                    MessageBoxW(hwnd, L"gamedata.bnd не найден в папке data этой сборки.\r\n"
+                                        L"Мутатор-челлендж невозможен.", L"Мутатор-челлендж", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
             }
+            bool onlyThisLevel = false;
+            if (levelPrepPossible) {
+                wstring modeMsg = L"Режим «Только этот уровень»?\r\n\r\n"
+                                  L"Да — в меню останется только выбранный эпизод: у остальных уровней и сетов (включая обучение) leveldata.xml временно получит state=\"locked\".\r\n"
+                                  L"Нет — открыть выбранный уровень, не трогая остальные.\r\n"
+                                  L"Отмена — не запускать игру.\r\n\r\n"
+                                  L"Временная правка gamedata.bnd будет автоматически откачена из backups\\mutators\\…\\gamedata.bnd.orig после выхода из игры.";
+                int r = MessageBoxW(hwnd, modeMsg.c_str(), L"Случайный челлендж — подготовка уровня", MB_YESNOCANCEL | MB_ICONQUESTION);
+                if (r == IDCANCEL) return 0;
+                onlyThisLevel = (r == IDYES);
+            }
+            bool challengePatched = false;
+            if (!isUnityProfile(pr) && (mutChallenge || levelPrepPossible)) {
+                ChallengeLevelPatch lvl{};
+                lvl.levelName = targetLevel;
+                lvl.onlyThisLevel = onlyThisLevel;
+                lvl.setTime = condTime && levelPrepPossible;
+                lvl.setMinQuota = condRating && levelPrepPossible;
+                wstring report;
+                if (!applyMutatorsEx(pr, mutWf, mutNf, mutAngryF, levelPrepPossible ? &lvl : nullptr, report)) {
+                    MessageBoxW(hwnd, (L"Не удалось подготовить челлендж:\r\n" + report).c_str(),
+                                L"Случайный челлендж", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+                challengePatched = true;
+                g_srPendingRollback = true;
+                g_srChallengeProfileDir = pr.dir;
+                saveData();
+            }
+            g_achHoldPopup = true;
+            g.activeProfile = pi;
+            saveData();
+            refreshAllLists();
+            g_achHoldPopup = false;
+            togglePlay();
+            if (challengePatched && !g_playing) {
+                // запуск не удался — сразу откатываем gamedata.bnd из .orig, не оставляя pendingRollback
+                rollbackPendingChallenge();
+            }
+            // g_playing уже true (если запуск удался) — события уйдут в очередь до конца сессии
+            if (mutChallenge) achMarkEvent(EV_MUTATOR);
+            achMarkEvent(EV_CHALLENGE);
             return 0;
         }
         case ID_GO_OPENLOG: {
@@ -9254,6 +9837,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_appClosing = true;
         if (g_catDlg && IsWindow(g_catDlg)) DestroyWindow(g_catDlg); // каталог не owned главного — закрываем явно
         g_catHiddenByMinimize = false;
+        glogAutoStop(); // на случай закрытия окна в обход finishSession: вернуть gameoptions.xml (loggamelogic)
         disableWindowDrop(hwnd);
         if (g_dropOverlay && IsWindow(g_dropOverlay)) { DestroyWindow(g_dropOverlay); g_dropOverlay = nullptr; g_dropOverlayOwner = nullptr; }
         if (g_hasProc) { TerminateProcess(g_proc.hProcess, 0); g_hasProc = false; }
@@ -9320,6 +9904,42 @@ static int runSelfTest() {
         wstring tag, perr;
         selftestCheck(L"atom parse picks newest beta semver", parseAtomReleases(xml, tag, perr) && tag == L"1.1.0-beta-3");
         selftestCheck(L"xmlUnescape works", xmlUnescape(L"a&amp;b&#x41;&#66;") == L"a&bAB");
+    }
+    // --- челлендж: правка leveldata.xml (только нужные атрибуты, структура сохраняется) ---
+    {
+        wstring doc = L"<leveldata>\r\n<set name=\"tutorial\" state=\"playable\"><level name=\"tutorial_1\" state=\"playable\" time=\"0\"/></set>\r\n"
+                      L"<set name=\"set01\" state=\"locked\"><level name=\"level_peep\" state=\"locked\" time=\"3600\" minquota=\"70\"/>"
+                      L"<level name=\"level_pie\" state=\"locked\" time=\"4320\" minquota=\"85\"/></set>\r\n"
+                      L"<set name=\"set02\" state=\"locked\"><level name=\"level_art\" state=\"locked\" time=\"5040\"/></set>\r\n</leveldata>";
+        ChallengeLevelPatch p{}; p.levelName = L"level_pie"; p.onlyThisLevel = true; p.setTime = true; p.setMinQuota = true;
+        wstring note; bool ok = patchLeveldataDoc(doc, p, note);
+        selftestCheck(L"challenge leveldata: patch applied", ok);
+        selftestCheck(L"challenge leveldata: target set/level playable + time/minquota", doc.find(L"<set name=\"set01\" state=\"playable\">") != wstring::npos &&
+                      doc.find(L"<level name=\"level_pie\" state=\"playable\" time=\"1440\" minquota=\"80\"/>") != wstring::npos);
+        selftestCheck(L"challenge leveldata: others locked incl tutorial", doc.find(L"<set name=\"tutorial\" state=\"locked\">") != wstring::npos &&
+                      doc.find(L"<level name=\"tutorial_1\" state=\"locked\" time=\"0\"/>") != wstring::npos &&
+                      doc.find(L"<level name=\"level_peep\" state=\"locked\" time=\"3600\" minquota=\"70\"/>") != wstring::npos &&
+                      doc.find(L"<set name=\"set02\" state=\"locked\">") != wstring::npos);
+        wstring doc2 = L"<leveldata><set name=\"tutorial\" state=\"playable\"><level name=\"tutorial_1\" state=\"playable\" time=\"0\"/></set>"
+                       L"<set name=\"set01\" state=\"locked\"><level name=\"level_pie\" state=\"locked\" time=\"4320\"/></set></leveldata>";
+        ChallengeLevelPatch p2{}; p2.levelName = L"level_pie"; p2.setTime = true; p2.setMinQuota = true;
+        wstring note2; bool ok2 = patchLeveldataDoc(doc2, p2, note2);
+        selftestCheck(L"challenge leveldata: only target touched, missing minquota not invented", ok2 &&
+                      doc2.find(L"<set name=\"set01\" state=\"playable\">") != wstring::npos &&
+                      doc2.find(L"<set name=\"tutorial\" state=\"playable\">") != wstring::npos &&
+                      doc2.find(L"<level name=\"level_pie\" state=\"playable\" time=\"1440\"/>") != wstring::npos &&
+                      doc2.find(L"minquota") == wstring::npos);
+        ChallengeLevelPatch p3{}; p3.levelName = L"level_missing"; wstring note3;
+        selftestCheck(L"challenge leveldata: missing level rejected", !patchLeveldataDoc(doc2, p3, note3));
+    }
+    // --- авто-спидран: разбор строки GameLogicLog##.xml и карта уровень → эпизод ---
+    {
+        wstring lvl, lvl2;
+        selftestCheck(L"gamelog: <level value=...> parsed", glogExtractLevelValue("<level value=\"level_pie\" seed=\"123\"/>", lvl) && lvl == L"level_pie");
+        selftestCheck(L"gamelog: foreign tags ignored", !glogExtractLevelValue("<object name=\"woody\" value=\"level_pie\"/>", lvl2) &&
+                      !glogExtractLevelValue("<leveldata value=\"x\"/>", lvl2));
+        int ei = -1; wstring disp;
+        selftestCheck(L"gamelog: level_pie -> 1.4 Яблочный пирог", episodeFromLevelName(L"level_pie", 1, ei, disp) && ei == 3 && disp == L"1.4 Яблочный пирог");
     }
 
     wstring sample = L"{\"tag_name\":\"v1.2.0\",\"html_url\":\"https://example/rel\",\"body\":\"line1\\nline2 \\\"q\\\"\",\"assets\":[{\"name\":\"KDSFanLauncher-portable.zip\",\"browser_download_url\":\"https://zip\"},{\"name\":\"KDSFanLauncher-Setup-1.2.0.exe\",\"browser_download_url\":\"https://exe\"}]}";
