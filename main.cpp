@@ -57,7 +57,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.1.0"
+#define KDS_APP_VERSION L"1.1.1"
 
 using std::wstring;
 using std::vector;
@@ -174,7 +174,7 @@ HWND g_goFull = nullptr, g_goBackbuffer = nullptr, g_goFps = nullptr, g_goTimeli
      g_goAutoscroll = nullptr, g_goCursors = nullptr, g_goMusicTrack = nullptr, g_goMasterTrack = nullptr,
      g_goMusicVal = nullptr, g_goMasterVal = nullptr, g_goBitdepth = nullptr, g_goStatus = nullptr;
 HWND g_modInfo = nullptr;
-HWND g_goLogLogic = nullptr, g_goLogPaint = nullptr, g_goLogSound = nullptr;
+HWND g_goLogLogic = nullptr, g_goLogPaint = nullptr, g_goLogSound = nullptr, g_goOpenLog = nullptr;
 HWND g_chkSpeedrun = nullptr, g_overlay = nullptr, g_chkProfOriginal = nullptr;
 int g_ovPrefX = 0, g_ovPrefY = 0, g_ovLastScreenW = 0, g_ovLastScreenH = 0;
 HFONT g_ovFontTimer = nullptr, g_ovFontSmall = nullptr; // шрифты компактной плашки оверлея
@@ -2177,6 +2177,12 @@ wstring documentsDir() {
     return wstring(buf) + L"\\Documents";
 }
 wstring desktopDir() { // учитывает перенаправление OneDrive у «Рабочего стола»
+    // тестовый хук песочницы: перенаправить «Рабочий стол» в %TEMP%, не трогая реальный
+    wstring testDir = envW(L"KDS_DESKTOP_DIR");
+    if (!testDir.empty()) {
+        while (testDir.size() > 3 && (testDir.back() == L'\\' || testDir.back() == L'/')) testDir.pop_back();
+        return testDir;
+    }
     PWSTR path = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &path)) && path) {
         wstring r = path;
@@ -3557,8 +3563,9 @@ void showFileCheckDialog(HWND owner, const Profile& pr) {
         g_fcReport += L"\r\n";
         g_fcReport += L"\rПримечание: у Unity-ремарстера нет .bnd-архивов и loading.tga.\r\n";
     } else {
-        // Классическая сборка
-        wstring dd = activeDataDir();
+        // Классическая сборка: проверяем data\ именно переданной сборки (для активной это то же самое,
+        // а из контекстного меню ПКМ можно проверить и неактивную строку списка)
+        wstring dd = profileDataDir(pr);
         g_fcReport += L"=== Классическая сборка ===\r\n";
         g_fcReport += L"data\\: " + (isDir(dd) ? L"есть (" + dd + L")" : L"НЕТ") + L"\r\n";
         for (auto* f : BND_FILES) {
@@ -4943,9 +4950,13 @@ bool applyGameOptionsUi() {
     doc = setAttrW(doc, L"screen", L"coloredcursors", chk(g_goCursors) ? L"true" : L"false");
     doc = setAttrW(doc, L"ingame", L"timelimit", chk(g_goTimelimit) ? L"true" : L"false");
     doc = setAttrW(doc, L"ingame", L"autoscroll", chk(g_goAutoscroll) ? L"true" : L"false");
-    doc = setAttrW(doc, L"system", L"loggamelogic", chk(g_goLogLogic) ? L"true" : L"false");
-    doc = setAttrW(doc, L"system", L"logpaintserver", chk(g_goLogPaint) ? L"true" : L"false");
-    doc = setAttrW(doc, L"sfx", L"logsound", chk(g_goLogSound) ? L"true" : L"false");
+    // Логи игры (loggamelogic/logpaintserver/logsound) — только для «Режима разработчика»:
+    // при выключенном режиме не затираем их значения в gameoptions.xml, если пользователь их не менял.
+    if (g.developerMode) {
+        doc = setAttrW(doc, L"system", L"loggamelogic", chk(g_goLogLogic) ? L"true" : L"false");
+        doc = setAttrW(doc, L"system", L"logpaintserver", chk(g_goLogPaint) ? L"true" : L"false");
+        doc = setAttrW(doc, L"sfx", L"logsound", chk(g_goLogSound) ? L"true" : L"false");
+    }
     if (g_goMusicTrack) doc = setAttrW(doc, L"sfx", L"musicvolume", std::to_wstring((int)SendMessageW(g_goMusicTrack, TBM_GETPOS, 0, 0)));
     if (g_goMasterTrack) doc = setAttrW(doc, L"sfx", L"mastervolume", std::to_wstring((int)SendMessageW(g_goMasterTrack, TBM_GETPOS, 0, 0)));
     if (g_goBitdepth) {
@@ -7856,6 +7867,15 @@ void snowSettingsShowDialog(HWND owner) {
 }
 
 // ----------------------------- настройки -----------------------------
+// Логи игры (loggamelogic / logpaintserver / logsound + «Открыть последний лог») — только в «Режиме разработчика».
+// При выключенном режиме просто скрываем эти 4 элемента; координаты остальных контролов и карточек не меняются.
+static void updateDevLogControlsVisibility() {
+    int cmd = g.developerMode ? SW_SHOW : SW_HIDE;
+    if (g_goLogLogic) ShowWindow(g_goLogLogic, cmd);
+    if (g_goLogPaint) ShowWindow(g_goLogPaint, cmd);
+    if (g_goLogSound) ShowWindow(g_goLogSound, cmd);
+    if (g_goOpenLog) ShowWindow(g_goOpenLog, cmd);
+}
 void createSettingsPage(HWND p) {
     mkStatic(p, L"Папка активной сборки:", 12, 12, 200, 20);
     g_pathEdit = mk(p, L"EDIT", L"", 12, 34, 620, 24, ID_SET_PATH,
@@ -7893,7 +7913,8 @@ void createSettingsPage(HWND p) {
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     g_goLogSound = mk(p, L"BUTTON", L"logsound", 420, 204, 150, 20, ID_GO_LOGSOUND,
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-    mkButton(p, L"Открыть последний лог", 612, 204, 180, 24, ID_GO_OPENLOG);
+    g_goOpenLog = mkButton(p, L"Открыть последний лог", 612, 204, 180, 24, ID_GO_OPENLOG);
+    updateDevLogControlsVisibility(); // видны только при включённом «Режиме разработчика»
     mkStatic(p, L"Громкость музыки:", 24, 226, 170, 20);
     g_goMusicTrack = mk(p, TRACKBAR_CLASSW, L"", 200, 226, 300, 22, ID_GO_MUSIC,
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS);
@@ -8625,6 +8646,174 @@ static void disableWindowDrop(HWND top) {
     dropHideOverlay();
 }
 
+// ----------------------------- контекстное меню сборки в g_profList (ПКМ) -----------------------------
+// Пункты меню только вызывают существующие обработчики (кнопки/функции), без дублирования логики.
+static void checkProfileFilesFor(HWND hwnd, Profile* pr) {
+    if (!pr) { MessageBoxW(hwnd, L"Нет активной сборки.", L"Проверка", MB_OK | MB_ICONWARNING); return; }
+    showFileCheckDialog(hwnd, *pr);
+    // «Инспектор» засчитываем тихо; попап покажем после закрытия окна KDS FileCheck
+    g_achHoldPopup = true;
+    achMarkEvent(EV_INSPECTOR);
+    g_achHoldPopup = false;
+}
+static void createShortcutFor(HWND hwnd, Profile* pr) {
+    if (!pr) { MessageBoxW(hwnd, L"Сначала добавь сборку.", L"Нет сборки", MB_OK | MB_ICONWARNING); return; }
+    wstring exe = pr->dir + L"\\" + pr->exeRel;
+    if (!fileExists(exe)) {
+        MessageBoxW(hwnd, (L"Не найден exe сборки:\r\n" + exe).c_str(), L"Ярлык", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    // имя файла: просто «<название сборки>.lnk», запрещённые в имени файла символы чистим
+    wstring safe;
+    for (wchar_t c : pr->name) {
+        if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' || c == L'"' ||
+            c == L'<' || c == L'>' || c == L'|' || c < 32)
+            safe += L'_';
+        else
+            safe += c;
+    }
+    if (safe.size() > 80) safe.resize(80);
+    if (safe.empty()) safe = L"сборка";
+    wstring desk = desktopDir();
+    if (desk.empty()) desk = g_appDir;
+    wstring link = desk + L"\\" + safe + L".lnk";
+    wstring workDir = parentDir(exe);
+    if (workDir.empty()) workDir = pr->dir;
+    wstring shortcutArgs;
+    if (isUnityProfile(*pr) && pr->unityBorderless) shortcutArgs = L"-screen-fullscreen 0 -popupwindow";
+    if (!createShortcut(exe, workDir, link, L"Как достать соседа — " + pr->name, shortcutArgs)) {
+        MessageBoxW(hwnd, (L"Не удалось создать ярлык:\r\n" + link).c_str(), L"Ошибка", MB_OK | MB_ICONERROR);
+        return;
+    }
+    wstring extra;
+    wstring stale = pr->dir + L"\\Как достать соседа.lnk"; // мусор от старой версии кнопки
+    if (fileExists(stale) && shortcutTargetIs(stale, exe)) {
+        if (DeleteFileW(stale.c_str()))
+            extra = L"\r\n\r\nСтарый ярлык из папки сборки удалён:\r\n" + stale;
+    }
+    MessageBoxW(hwnd, (L"Ярлык создан на рабочем столе:\r\n" + link +
+                      L"\r\n\r\nЗапускает сборку «" + pr->name + L"»:\r\n" + exe +
+                      L"\r\n\r\nРабочая папка: " + workDir + extra).c_str(),
+                L"Готово", MB_OK | MB_ICONINFORMATION);
+    achMarkEvent(EV_SHORTCUT); // попап — после закрытия MessageBox
+}
+
+// Owner-draw пункты контекстного меню: тёмная/светлая палитра приложения (не системная).
+enum : UINT { CMD_PROF_ACTIVATE_PLAY = 0x7A01, CMD_PROF_OPEN_DIR, CMD_PROF_OPEN_SAVES, CMD_PROF_CHECK_FILES, CMD_PROF_SHORTCUT, CMD_PROF_REMOVE };
+static int profMenuMeasureText(const wchar_t* text) {
+    HDC dc = GetDC(g_main);
+    if (!dc) return 120;
+    HFONT f = g_font ? g_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HGDIOBJ old = SelectObject(dc, f);
+    SIZE sz{};
+    if (text && *text) GetTextExtentPoint32W(dc, text, (int)wcslen(text), &sz);
+    if (old) SelectObject(dc, old);
+    ReleaseDC(g_main, dc);
+    return sz.cx;
+}
+static void profMenuMeasure(MEASUREITEMSTRUCT* mis) {
+    if (!mis || mis->CtlType != ODT_MENU) return;
+    const wchar_t* text = (const wchar_t*)mis->itemData;
+    if (!text || !*text) {
+        mis->itemWidth = SC(40);
+        mis->itemHeight = SC(9);
+    } else {
+        mis->itemWidth = SC(16) + profMenuMeasureText(text) + SC(20);
+        mis->itemHeight = SC(26);
+    }
+}
+static void profMenuDraw(DRAWITEMSTRUCT* dis) {
+    if (!dis || !dis->hDC) return;
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool dark = g.darkTheme;
+    const wchar_t* text = (const wchar_t*)dis->itemData;
+    bool isItem = (text && *text);
+    bool selected = isItem && (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF bg = dark ? (selected ? RGB(70, 50, 20) : RGB(41, 41, 47))
+                       : (selected ? RGB(255, 230, 180) : RGB(255, 251, 239));
+    HBRUSH br = CreateSolidBrush(bg);
+    FillRect(hdc, &rc, br);
+    DeleteObject(br);
+    if (!isItem) {
+        // тонкий разделитель вместо системного
+        int y = (rc.top + rc.bottom) / 2;
+        RECT line{ rc.left + SC(8), y, rc.right - SC(8), y + 1 };
+        HBRUSH lb = CreateSolidBrush(dark ? COL_DARK_CARD_BORDER : COL_LIGHT_CARD_BORDER);
+        FillRect(hdc, &line, lb);
+        DeleteObject(lb);
+        return;
+    }
+    if (selected) {
+        HBRUSH sb = CreateSolidBrush(COL_ACCENT);
+        RECT bar{ rc.left + SC(5), rc.top + SC(6), rc.left + SC(8), rc.bottom - SC(6) };
+        FillRect(hdc, &bar, sb);
+        DeleteObject(sb);
+    }
+    HFONT f = g_font ? g_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HGDIOBJ old = SelectObject(hdc, f);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, dark ? (selected ? RGB(255, 245, 230) : COL_DARK_TEXT) : RGB(42, 33, 19));
+    RECT tr = rc;
+    tr.left += SC(16);
+    tr.right -= SC(10);
+    DrawTextW(hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (old) SelectObject(hdc, old);
+}
+static void showProfileContextMenu(HWND hwnd, int row) {
+    if (!g_profList || row < 0 || row >= ListView_GetItemCount(g_profList)) return;
+    // fillProfileList заполняет строки 1:1 в порядке g.profiles (lParam не используется) → индекс профиля = номер строки
+    int idx = row;
+    if (idx < 0 || idx >= (int)g.profiles.size()) return;
+    // Выделение: уже выделенную строку не трогаем; невыделенную — выделяем (чтобы существующие
+    // обработчики, читающие выбранную строку g_profList, работали с этой сборкой). F2 не затрагивается.
+    if (!(ListView_GetItemState(g_profList, row, LVIS_SELECTED) & LVIS_SELECTED)) {
+        ListView_SetItemState(g_profList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(g_profList, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    HMENU hm = CreatePopupMenu();
+    if (!hm) return;
+    AppendMenuW(hm, MF_OWNERDRAW, CMD_PROF_ACTIVATE_PLAY, (LPCWSTR)L"Сделать активной и запустить");
+    AppendMenuW(hm, MF_OWNERDRAW, CMD_PROF_OPEN_DIR, (LPCWSTR)L"Открыть папку сборки");
+    AppendMenuW(hm, MF_OWNERDRAW, CMD_PROF_OPEN_SAVES, (LPCWSTR)L"Открыть папку сейвов");
+    AppendMenuW(hm, MF_OWNERDRAW | MF_DISABLED | MF_GRAYED, 0, (LPCWSTR)nullptr);
+    AppendMenuW(hm, MF_OWNERDRAW, CMD_PROF_CHECK_FILES, (LPCWSTR)L"Проверить файлы (CRC32)");
+    AppendMenuW(hm, MF_OWNERDRAW, CMD_PROF_SHORTCUT, (LPCWSTR)L"Создать ярлык на рабочий стол");
+    AppendMenuW(hm, MF_OWNERDRAW | MF_DISABLED | MF_GRAYED, 0, (LPCWSTR)nullptr);
+    AppendMenuW(hm, MF_OWNERDRAW, CMD_PROF_REMOVE, (LPCWSTR)L"Убрать из списка");
+    MENUINFO mi{}; mi.cbSize = sizeof(mi); mi.fMask = MIM_BACKGROUND;
+    mi.hbrBack = g.darkTheme ? g_brushCardDark : g_brushCardLight;
+    SetMenuInfo(hm, &mi);
+    POINT pt{}; GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    int cmd = TrackPopupMenu(hm, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(hm);
+    if (cmd) {
+        switch (cmd) {
+        case CMD_PROF_ACTIVATE_PLAY:
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_PROF_ACTIVE, BN_CLICKED), 0);
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_PLAY, BN_CLICKED), 0);
+            break;
+        case CMD_PROF_OPEN_DIR:
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_PROF_OPEN, BN_CLICKED), 0);
+            break;
+        case CMD_PROF_OPEN_SAVES:
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_PROF_SAVEFOLDER, BN_CLICKED), 0);
+            break;
+        case CMD_PROF_CHECK_FILES:
+            if (idx >= 0 && idx < (int)g.profiles.size()) checkProfileFilesFor(hwnd, &g.profiles[idx]);
+            break;
+        case CMD_PROF_SHORTCUT:
+            if (idx >= 0 && idx < (int)g.profiles.size()) createShortcutFor(hwnd, &g.profiles[idx]);
+            break;
+        case CMD_PROF_REMOVE:
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_PROF_REMOVE, BN_CLICKED), 0);
+            break;
+        }
+    }
+}
+
 // ----------------------------- главный WndProc -----------------------------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_APP + 1) { refreshAllLists(); return 0; } // отложенное обновление после переименования в списке
@@ -8758,8 +8947,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTextColor(hdc, COL_DARK_TEXT);
         return (LRESULT)g_brushDarkEdit;
     }
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lp;
+        if (mis && mis->CtlType == ODT_MENU) { profMenuMeasure(mis); return TRUE; }
+        break;
+    }
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType == ODT_MENU) { profMenuDraw(dis); return TRUE; } // контекстное меню сборки (тёмная/светлая тема)
         if (dis->CtlType == 101) { // ODT_TAB — плоские вкладки с оранжевым акцентом
             HDC hdc = dis->hDC;
             bool selected = (dis->itemState & ODS_SELECTED) != 0
@@ -8932,6 +9127,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (i >= 0) { g.activeProfile = i; saveData(); refreshAllLists(); }
             return 0;
         }
+        if (hdr->hwndFrom == g_profList && hdr->code == NM_RCLICK) {
+            // ПКМ по строке сборки: контекстное меню (существующие обработчики, без ломки выделения и F2)
+            NMITEMACTIVATE* ia = (NMITEMACTIVATE*)lp;
+            if (ia && ia->iItem >= 0) showProfileContextMenu(hwnd, ia->iItem);
+            return 0;
+        }
         // NM_CUSTOMDRAW от ListView приходит родителю (MAIN окну) — обрабатываем здесь,
         // чтобы убрать синее выделение #0078D7 и пунктир DrawFocusRect.
         if (hdr->code == NM_CUSTOMDRAW) {
@@ -9038,6 +9239,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (code == BN_CLICKED && id == ID_SET_DEVELOPER) {
             g.developerMode = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
             saveData();
+            // сразу показать/скрыть логи игры на вкладке «Настройки» (loggamelogic/logpaintserver/logsound + «Открыть последний лог»)
+            updateDevLogControlsVisibility();
             // сразу показать/скрыть чекбокс спидрана на вкладке «Игра»
             if (g_chkSpeedrun) ShowWindow(g_chkSpeedrun, g.developerMode ? SW_SHOW : SW_HIDE);
             // чекбокс FPS: виден в режиме разработчика; активен для классических сборок,
@@ -9214,50 +9417,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (activeProfile()) removeProfileAt(g.activeProfile);
             return 0;
         }
-        case ID_SHORTCUT: {
-            // ярлык НА РАБОЧЕМ СТОЛЕ → на exe активной (конкретной) сборки
-            Profile* pr = activeProfile();
-            if (!pr) { MessageBoxW(hwnd, L"Сначала добавь сборку.", L"Нет сборки", MB_OK | MB_ICONWARNING); return 0; }
-            wstring exe = activeExeFull();
-            if (!fileExists(exe)) {
-                MessageBoxW(hwnd, (L"Не найден exe сборки:\r\n" + exe).c_str(), L"Ярлык", MB_OK | MB_ICONWARNING);
-                return 0;
-            }
-            // имя файла: просто «<название сборки>.lnk», запрещённые в имени файла символы чистим
-            wstring safe;
-            for (wchar_t c : pr->name) {
-                if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' || c == L'"' ||
-                    c == L'<' || c == L'>' || c == L'|' || c < 32)
-                    safe += L'_';
-                else
-                    safe += c;
-            }
-            if (safe.size() > 80) safe.resize(80);
-            if (safe.empty()) safe = L"сборка";
-            wstring desk = desktopDir();
-            if (desk.empty()) desk = g_appDir;
-            wstring link = desk + L"\\" + safe + L".lnk";
-            wstring workDir = parentDir(exe);
-            if (workDir.empty()) workDir = pr->dir;
-            wstring shortcutArgs;
-            if (isUnityProfile(*pr) && pr->unityBorderless) shortcutArgs = L"-screen-fullscreen 0 -popupwindow";
-            if (!createShortcut(exe, workDir, link, L"Как достать соседа — " + pr->name, shortcutArgs)) {
-                MessageBoxW(hwnd, (L"Не удалось создать ярлык:\r\n" + link).c_str(), L"Ошибка", MB_OK | MB_ICONERROR);
-                return 0;
-            }
-            wstring extra;
-            wstring stale = pr->dir + L"\\Как достать соседа.lnk"; // мусор от старой версии кнопки
-            if (fileExists(stale) && shortcutTargetIs(stale, exe)) {
-                if (DeleteFileW(stale.c_str()))
-                    extra = L"\r\n\r\nСтарый ярлык из папки сборки удалён:\r\n" + stale;
-            }
-            MessageBoxW(hwnd, (L"Ярлык создан на рабочем столе:\r\n" + link +
-                              L"\r\n\r\nЗапускает сборку «" + pr->name + L"»:\r\n" + exe +
-                              L"\r\n\r\nРабочая папка: " + workDir + extra).c_str(),
-                        L"Готово", MB_OK | MB_ICONINFORMATION);
-            achMarkEvent(EV_SHORTCUT); // попап — после закрытия MessageBox
+        case ID_SHORTCUT:
+            createShortcutFor(hwnd, activeProfile());
             return 0;
-        }
         case ID_OPEN_FOLDER:
         case ID_PROF_OPEN: {
             Profile* pr = activeProfile();
@@ -9267,13 +9429,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case ID_CHECK_FILES: {
-            Profile* pr = activeProfile();
-            if (!pr) { MessageBoxW(hwnd, L"Нет активной сборки.", L"Проверка", MB_OK | MB_ICONWARNING); return 0; }
-            showFileCheckDialog(hwnd, *pr);
-            // «Инспектор» засчитываем тихо; попап покажем после закрытия окна KDS FileCheck
-            g_achHoldPopup = true;
-            achMarkEvent(EV_INSPECTOR);
-            g_achHoldPopup = false;
+            checkProfileFilesFor(hwnd, activeProfile());
             return 0;
         }
         case ID_PROF_ADD: {
@@ -10386,8 +10542,8 @@ static void catStartInstall(const CatalogItem& it) {
         if (item.mode == L"yandex") {
             std::wstring href, yerr;
             if (!CatalogResolveYandexUrl(item.url, href, yerr)) {
-                postMsg(0, L"Не удалось получить ссылку Яндекс.Диска.\r\n" + yerr +
-                           L"\r\n\r\nМожно открыть исходную ссылку в браузере кнопкой «Источник».");
+                // код 5: ошибка получения ссылки Яндекс.Диска — UI спросит, открыть ли исходную ссылку в браузере
+                postMsg(5, item.url + L"\n" + yerr);
                 return;
             }
             downloadUrl = href;
@@ -10509,6 +10665,13 @@ static void catStartInstall(const CatalogItem& it) {
         DeleteFileW(dlPath.c_str());
         postMsg(1, L"Готово! Архив распакован в «" + unpackDir + L"».");
     }).detach();
+}
+// Главная кнопка каталога («Скачать и установить» / «Скачать с сайта»): общий вызов для кнопки,
+// двойного клика по строке и Enter в списке — срабатывает только если кнопка активна и не идёт загрузка.
+static void catInvokePrimaryButton(HWND catHwnd) {
+    if (!catHwnd || g_catDownloading) return;
+    if (!g_catBtnDownload || !IsWindowEnabled(g_catBtnDownload)) return;
+    SendMessageW(catHwnd, WM_COMMAND, MAKEWPARAM(2010, BN_CLICKED), (LPARAM)g_catBtnDownload);
 }
 
 // Мягкая 1 px рамка вокруг EDIT каталога (без системных WS_BORDER / WS_EX_CLIENTEDGE)
@@ -11335,6 +11498,24 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::wstring* pstr = (std::wstring*)lp;
         std::wstring msg = pstr ? *pstr : L"";
         delete pstr;
+        if (wp == 5) {
+            // Ошибка получения прямой ссылки Яндекс.Диска: предлагаем открыть исходную ссылку в браузере
+            // (напрямую item.url, даже если sourceUrl == url и кнопка «Источник» серая).
+            catSetDownloading(false);
+            std::wstring url = msg, reason;
+            size_t nl = msg.find(L'\n');
+            if (nl != std::wstring::npos) { url = msg.substr(0, nl); reason = msg.substr(nl + 1); }
+            else { url.clear(); reason = msg; }
+            while (!url.empty() && (url.back() == L'\r' || url.back() == L'\n' || url.back() == L' ')) url.pop_back();
+            while (!reason.empty() && (reason.front() == L'\r' || reason.front() == L'\n')) reason.erase(reason.begin());
+            std::wstring prompt = L"Не удалось получить ссылку Яндекс.Диска.\r\n" + reason +
+                                  L"\r\n\r\nОткрыть эту ссылку в браузере?";
+            if (MessageBoxW(hwnd, prompt.c_str(), L"Каталог", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                if (!url.empty()) ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            if (g_catStatus) SetWindowTextW(g_catStatus, L"Не удалось получить ссылку Яндекс.Диска");
+            return 0;
+        }
         if (wp == 3) {
             catSetDownloading(false);
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Не удалось распаковать 7z/RAR/SFX");
@@ -11438,6 +11619,26 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         NMHDR* nm = (NMHDR*)lp;
         if (nm->hwndFrom == g_catList && nm->code == NM_CUSTOMDRAW) {
             return listViewOnCustomDraw((NMLVCUSTOMDRAW*)lp);
+        }
+        if (nm->hwndFrom == g_catList && nm->code == NM_DBLCLK) {
+            // Двойной клик по строке = нажатие главной кнопки («Скачать и установить» / «Скачать с сайта»)
+            NMITEMACTIVATE* ia = (NMITEMACTIVATE*)lp;
+            if (ia && ia->iItem >= 0) {
+                LVITEMW lvi{}; lvi.mask = LVIF_PARAM; lvi.iItem = ia->iItem;
+                if (SendMessageW(g_catList, LVM_GETITEMW, 0, (LPARAM)&lvi)) catSelectItem((int)lvi.lParam);
+                catInvokePrimaryButton(hwnd);
+            }
+            return 0;
+        }
+        if (nm->hwndFrom == g_catList && (nm->code == LVN_KEYDOWN || nm->code == NM_RETURN)) {
+            // Enter при фокусе в списке (если не идёт загрузка) — тоже главная кнопка
+            bool enter = (nm->code == NM_RETURN);
+            if (nm->code == LVN_KEYDOWN) {
+                NMLVKEYDOWN* kd = (NMLVKEYDOWN*)lp;
+                enter = (kd && kd->wVKey == VK_RETURN);
+            }
+            if (enter && !g_catDownloading) catInvokePrimaryButton(hwnd);
+            return 0;
         }
         if (nm->hwndFrom == g_catList && nm->code == LVN_ITEMCHANGED) {
             NMLISTVIEW* nv = (NMLISTVIEW*)lp;
