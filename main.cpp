@@ -75,7 +75,7 @@ constexpr int ID_PACKLIST = 1151, ID_PACK_ADD = 1152, ID_PACK_INSTALL = 1153, ID
 constexpr int ID_ACHLIST = 1250, ID_ACHSUMMARY = 1251;
 constexpr int ID_SET_PATH = 1501, ID_SET_BROWSE = 1502, ID_SET_EXPORT = 1504, ID_SET_RESET = 1505, ID_SET_DARK = 1506,
               ID_SET_DISCORD = 1507, ID_SET_DISCORDID = 1508, ID_SET_AUTO_UPDATE = 1510, ID_CHECK_UPDATE = 1511,
-              ID_SET_DEVELOPER = 1512, ID_SET_SNOW = 1513, ID_SET_MAIN_TOPMOST = 1515, ID_SET_BETA_UPDATES = 1516;
+              ID_SET_DEVELOPER = 1512, ID_SET_SNOW = 1513, ID_SET_BETA_UPDATES = 1516;
 constexpr int ID_GO_FULL = 1600, ID_GO_BACKBUFFER = 1601, ID_GO_FPS = 1602, ID_GO_TIMELIMIT = 1603,
               ID_GO_AUTOSCROLL = 1604, ID_GO_CURSORS = 1605, ID_GO_APPLY = 1606, ID_GO_MUSIC = 1610,
               ID_GO_MASTER = 1611, ID_GO_BITDEPTH = 1612;
@@ -83,7 +83,7 @@ constexpr int ID_PROF_ISOLATE = 1106, ID_PROF_SAVEFOLDER = 1107, ID_PROF_FIND = 
 constexpr int ID_CATALOG_OPEN = 1112, ID_MODS_FILE = 1113;
 constexpr int ID_GO_LOGLOGIC = 1613, ID_GO_LOGPAINT = 1614, ID_GO_LOGSOUND = 1615, ID_GO_OPENLOG = 1616, ID_GO_KILL = 1617;
 constexpr int ID_OPT_SPEEDRUN = 1025;
-constexpr UINT_PTR TIMER_ID = 42, TIMER_SNOW = 43;
+constexpr UINT_PTR TIMER_ID = 42, TIMER_SNOW = 43, TIMER_SMART_DRAG = 44;
 
 const wchar_t* TAB_NAMES[4] = {L"Игра", L"Моды и сборки", L"Достижения", L"Настройки"};
 constexpr wchar_t PANEL_CLASS[] = L"KDSLauncherPanel";
@@ -152,7 +152,6 @@ struct Data {
     bool soundsEnabled = true;
     bool autoUpdateCheck = true;
     bool checkBetaUpdates = false;
-    bool mainTopmost = false;
     bool developerMode = false;
     vector<Profile> profiles;
     int activeProfile = 0;
@@ -184,7 +183,7 @@ bool g_ovBtnHoverPlayPause = false, g_ovBtnHoverFinish = false, g_ovBtnHoverRese
 bool g_ovBtnPressedPlayPause = false, g_ovBtnPressedFinish = false, g_ovBtnPressedReset = false, g_ovBtnPressedMenu = false;
 HWND g_mutSpeedCombo = nullptr, g_mutAngryCombo = nullptr, g_mutApplyBtn = nullptr, g_mutRollbackBtn = nullptr;
 HWND g_chkHighDpi = nullptr, g_chkSounds = nullptr, g_noteEdit = nullptr, g_chkUnityBorderless = nullptr, g_chkDeveloper = nullptr, g_chkSnow = nullptr;
-HWND g_chkMainTopmost = nullptr, g_chkBetaUpdates = nullptr;
+HWND g_chkBetaUpdates = nullptr;
 HWND g_verLabel = nullptr; // «Версия x.y.z» в правом нижнем углу вкладки «Настройки»
 bool g_srRunning = false, g_srPaused = false;
 ULONGLONG g_srStartTick = 0, g_srAccumMs = 0;
@@ -236,7 +235,7 @@ HICON g_gameIcon = nullptr;
 static HWND g_catDlg = nullptr;
 static HWND g_catOwner = nullptr;            // скрытый владелец каталога: не связывает topmost каталога с g_main
 static bool g_catHiddenByMinimize = false;   // каталог скрыт (SW_HIDE) вместе со свёрнутым главным окном — вернуть при восстановлении
-static void applyCatalogTopmost();           // переприменить независимый topmost каталога по его галочке
+static void raiseDropOverlayIfVisible();     // поднять видимую плашку Drag & Drop над TOPMOST-окнами лаунчера
 void speedrunPbLoad();
 void speedrunPbShowDialog(HWND owner);
 static void catalogOnThemeChanged();
@@ -1574,14 +1573,64 @@ bool g_hasProc = false, g_playing = false;
 ULONGLONG g_startedTick = 0;
 long long g_sessionStartUnix = 0;
 
-// Topmost главного окна принадлежит только галочке «Поверх окон» (MainTopmost).
-// На время запущенной игры (g_playing/g_hasProc) окно лаунчера временно опускается,
-// чтобы не перекрывать игру; после finishSession() флаг восстанавливается.
-static void applyMainTopmost() {
-    if (!g_main || !IsWindow(g_main)) return;
-    bool on = g.mainTopmost && !g_playing && !g_hasProc;
-    SetWindowPos(g_main, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+// «Поверх окон» теперь автоматический и только на время перетаскивания файла из Проводника/Рабочего стола.
+// Ручных галочек и глобальных WH_MOUSE_LL-хуков нет: лёгкий таймер TIMER_SMART_DRAG (~120 мс) проверяет
+// зажатую кнопку мыши и наличие видимого top-level окна класса SysDragImage (shell drag image).
+static bool g_smartTopmostActive = false;
+
+// Есть ли на экране видимое окно класса SysDragImage (признак реального shell drag-and-drop файла;
+// при обычном клике/выделении/таскании окон оно не создаётся).
+static bool isShellFileDragVisible() {
+    struct FindCtx { bool found = false; } ctx;
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        if (!h || !IsWindowVisible(h)) return TRUE;
+        wchar_t cls[64] = {};
+        if (GetClassNameW(h, cls, 64) > 0 && lstrcmpW(cls, L"SysDragImage") == 0) {
+            reinterpret_cast<FindCtx*>(lp)->found = true;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+// Гарантированный сброс: HWND_NOTOPMOST для g_main и открытого каталога + g_smartTopmostActive = false.
+static void clearSmartTopmost() {
+    if (g_main && IsWindow(g_main))
+        SetWindowPos(g_main, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (g_catDlg && IsWindow(g_catDlg))
+        SetWindowPos(g_catDlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (g_catOwner && IsWindow(g_catOwner))
+        SetWindowPos(g_catOwner, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_smartTopmostActive = false;
+}
+
+// Один тик TIMER_SMART_DRAG: пока кнопка мыши не нажата — почти нулевая нагрузка (два GetAsyncKeyState).
+static void smartDragTopmostTick() {
+    const bool btnDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+    if (!btnDown) {
+        if (g_smartTopmostActive) clearSmartTopmost(); // кнопку отпустили — сразу снимаем TOPMOST
+        return;
+    }
+    // Кнопка зажата и TOPMOST уже включён: ДЕРЖИМ его до отпускания кнопки/дропа,
+    // даже если SysDragImage временно скрылся над нашим окном.
+    if (g_smartTopmostActive) return;
+    if (g_playing || g_hasProc) return; // никогда не вылезать поверх запущенной игры
+    if (!g_main || !IsWindow(g_main) || IsIconic(g_main)) return; // не разворачивать свёрнутый лаунчер
+    if (g_catHiddenByMinimize) return;
+    if (!isShellFileDragVisible()) return; // обычный клик/выделение/перетаскивание окна — ничего не делаем
+    // Реальный drag-and-drop файла: g_main, затем владелец и каталог (если открыт) — каталог остаётся выше g_main,
+    // без активации. Каталог — owned-окно скрытого владельца g_catOwner: без TOPMOST у владельца owned-окно
+    // не получает WS_EX_TOPMOST (системное правило), поэтому поднимаем владельца перед каталогом.
+    SetWindowPos(g_main, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (g_catDlg && IsWindow(g_catDlg) && IsWindowVisible(g_catDlg) && !IsIconic(g_catDlg)) {
+        if (g_catOwner && IsWindow(g_catOwner))
+            SetWindowPos(g_catOwner, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(g_catDlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    // Плашка Drag & Drop могла быть показана до первого тика таймера — поднимаем её над TOPMOST-окнами лаунчера
+    raiseDropOverlayIfVisible();
+    g_smartTopmostActive = true;
 }
 
 // ----------------------------- helpers -----------------------------
@@ -1739,7 +1788,7 @@ void loadData() {
     g.soundsEnabled = iniGetInt(L"Settings", L"SoundsEnabled", 1) != 0;
     g.autoUpdateCheck = iniGetInt(L"Settings", L"AutoUpdateCheck", 1) != 0;
     g.checkBetaUpdates = iniGetInt(L"Settings", L"CheckBetaUpdates", 0) != 0;
-    g.mainTopmost = iniGetInt(L"Settings", L"MainTopmost", 0) != 0;
+    // старые ключи MainTopmost / CatalogTopmost из launcher.ini игнорируются (ручных галочек больше нет)
     g.developerMode = iniGetInt(L"Settings", L"DeveloperMode", 0) != 0;
     g_newYearSnow = iniGetInt(L"Settings", L"NewYearSnow", 0) != 0;
     // Настройки снега (с безопасным clamp при чтении)
@@ -1864,7 +1913,6 @@ void saveData() {
     iniSetInt(L"Settings", L"SoundsEnabled", g.soundsEnabled ? 1 : 0);
     iniSetInt(L"Settings", L"AutoUpdateCheck", g.autoUpdateCheck ? 1 : 0);
     iniSetInt(L"Settings", L"CheckBetaUpdates", g.checkBetaUpdates ? 1 : 0);
-    iniSetInt(L"Settings", L"MainTopmost", g.mainTopmost ? 1 : 0);
     iniSetInt(L"Settings", L"DeveloperMode", g.developerMode ? 1 : 0);
     iniSetInt(L"Settings", L"NewYearSnow", g_newYearSnow ? 1 : 0);
     iniSetInt(L"Settings", L"SnowCount", g_snowCount);
@@ -5811,9 +5859,9 @@ static void achRepositionAndRaise() {
     SetWindowPos(g_achDlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetWindowPos(g_achDlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     // Флаг WS_EX_TOPMOST у owned-попапа и его владельца связаны системой: NOTOPMOST у попапа снимает
-    // topmost и с g_main. Возвращаем главному окну topmost по его галочке «Поверх окон» (если включена);
-    // попап при этом остаётся над владельцем, т.к. owned-окно всегда выше своего owner.
-    applyMainTopmost();
+    // topmost и с g_main. Умный «Поверх окон» на время драга сбрасываем (попап остаётся над владельцем,
+    // т.к. owned-окно всегда выше своего owner).
+    clearSmartTopmost();
     BringWindowToTop(g_achDlg);
     SetForegroundWindow(g_achDlg);
 }
@@ -7529,7 +7577,7 @@ void finishSession(bool terminate) {
     CloseHandle(g_proc.hProcess);
     CloseHandle(g_proc.hThread);
     g_hasProc = false; g_playing = false;
-    applyMainTopmost(); // вернуть «Поверх окон», если галочка включена
+    clearSmartTopmost(); // на время игры/после неё «умный topmost» не активен
     KillTimer(g_main, TIMER_ID);
     if (g_playBtn) { SetWindowTextW(g_playBtn, L"▶  Играть"); SendMessageW(g_playBtn, WM_SETFONT, (WPARAM)g_fontBold, TRUE); }
     if (g.trackTime && dur > 0) {
@@ -7617,7 +7665,7 @@ void togglePlay() {
         return;
     }
     g_hasProc = true; g_playing = true;
-    applyMainTopmost(); // на время игры снимаем topmost с главного окна (если он был)
+    clearSmartTopmost(); // на время игры «Поверх окон» не используется (таймер тоже пропускает при g_playing/g_hasProc)
     g_startedTick = GetTickCount64();
     g_sessionStartUnix = (long long)time(nullptr);
     discordRequestUpdate();
@@ -8019,9 +8067,7 @@ void createSettingsPage(HWND p) {
     g_chkDark = mk(p, L"BUTTON", L"Тёмная тема оформления", 12, 394, 180, 22, ID_SET_DARK,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkDark, BM_SETCHECK, g.darkTheme ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_chkMainTopmost = mk(p, L"BUTTON", L"Поверх окон", 200, 394, 120, 22, ID_SET_MAIN_TOPMOST,
-                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-    SendMessageW(g_chkMainTopmost, BM_SETCHECK, g.mainTopmost ? BST_CHECKED : BST_UNCHECKED, 0);
+    // Ручной галочки «Поверх окон» больше нет: topmost включается автоматически только на время перетаскивания файла.
     g_chkSnow = mk(p, L"BUTTON", L"Новогодний снег", 650, 394, 145, 22, ID_SET_SNOW,
                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     SendMessageW(g_chkSnow, BM_SETCHECK, g_newYearSnow ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -8409,6 +8455,10 @@ struct InstallerWatchResult {
 // окна под курсором вызывает DragLeave → скрытие → DragEnter → мигание.
 static HWND g_dropOverlay = nullptr;
 static HWND g_dropOverlayOwner = nullptr;
+static void raiseDropOverlayIfVisible() {
+    if (g_dropOverlay && IsWindow(g_dropOverlay) && IsWindowVisible(g_dropOverlay))
+        SetWindowPos(g_dropOverlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
 static bool g_dropOverlayDark = false;
 static bool g_dropOverlayClassReg = false;
 
@@ -8629,6 +8679,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* pdo, DWORD, POINTL, DWORD* pdwEffect) override {
         dropHideOverlay();
+        clearSmartTopmost(); // дроп завершён — «умный topmost» больше не нужен
         HWND root = DropRoot();
         bool ok = m_accept && m_pData && RootAllowed() && IsHDrop(m_pData) && pdo && IsHDrop(pdo);
         if (!ok) {
@@ -8896,15 +8947,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_catHiddenByMinimize = true;
                 ShowWindow(g_catDlg, SW_HIDE);
             }
+            clearSmartTopmost(); // свёрнутый лаунчер не должен оставаться TOPMOST
         } else if (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED) {
             if (g_catHiddenByMinimize && g_catDlg && IsWindow(g_catDlg)) {
                 g_catHiddenByMinimize = false;
                 // после SIZE_MINIMIZED + SW_HIDE окно могло остаться iconic — обязательно восстановить
                 if (IsIconic(g_catDlg)) ShowWindow(g_catDlg, SW_RESTORE);
                 ShowWindow(g_catDlg, SW_SHOW);
-                // переприменяем независимый topmost на оба окна (у каждого своя галочка)
-                applyMainTopmost();
-                applyCatalogTopmost();
             }
             if (g_achDlg) achRepositionAndRaise();
             else if (g_achPopupDeferred && !g_achDlg && !g_playing && !g_hasProc &&
@@ -8916,14 +8965,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_ACTIVATE:
         if (wp == WA_ACTIVE || wp == WA_CLICKACTIVE) {
-            // Сохраняем привычное поведение: открытый каталог остаётся поверх главного окна,
-            // кроме случая, когда главное окно topmost, а каталог — нет (тогда topmost главного главнее).
-            if (g_catDlg && IsWindow(g_catDlg) && IsWindowVisible(g_catDlg) && !IsIconic(g_catDlg)) {
-                bool mainTop = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-                bool catTop = (GetWindowLongPtrW(g_catDlg, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-                if (!(mainTop && !catTop))
-                    SetWindowPos(g_catDlg, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+            // Открытый каталог остаётся поверх главного окна (в т.ч. когда оба TOPMOST во время драга).
+            if (g_catDlg && IsWindow(g_catDlg) && IsWindowVisible(g_catDlg) && !IsIconic(g_catDlg))
+                SetWindowPos(g_catDlg, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             if (g_achDlg) achRepositionAndRaise();
             else if (g_achPopupDeferred && !g_achDlg && !g_playing && !g_hasProc &&
                      !g_appClosing && !g_fcDlg && !g_pendingAch.empty() && g_achShowReady) {
@@ -9078,6 +9122,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto paths = std::move(m->paths);
             bool fromCatalog = m->fromCatalog;
             delete m;
+            clearSmartTopmost(); // дроп получен — «умный topmost» сразу сбрасываем
             HWND owner = (fromCatalog && g_catDlg && IsWindow(g_catDlg)) ? g_catDlg : hwnd;
             handleDroppedItems(owner, paths, fromCatalog);
         }
@@ -9107,6 +9152,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == 102) srFinishSavePB(g_main); // F8: финиш + сохранить PB
         return 0;
     case WM_TIMER:
+        if (wp == TIMER_SMART_DRAG) { smartDragTopmostTick(); return 0; }
         if (wp == TIMER_GLOG) { glogPoll(); return 0; }
         if (wp == TIMER_ACH_SHOW) {
             KillTimer(g_main, TIMER_ACH_SHOW);
@@ -9293,12 +9339,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (code == BN_CLICKED && id == ID_SET_BETA_UPDATES) {
             g.checkBetaUpdates = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
             saveData();
-            return 0;
-        }
-        if (code == BN_CLICKED && id == ID_SET_MAIN_TOPMOST) {
-            g.mainTopmost = SendMessageW(ctl, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            saveData();
-            applyMainTopmost(); // только g_main; каталог управляет своим topmost сам
             return 0;
         }
         if (code == BN_CLICKED && id == ID_SET_DEVELOPER) {
@@ -10056,6 +10096,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         g_appClosing = true;
+        KillTimer(g_main, TIMER_SMART_DRAG); // таймер умного «Поверх окон» больше не нужен
+        clearSmartTopmost();
         if (g_catDlg && IsWindow(g_catDlg)) DestroyWindow(g_catDlg); // каталог не owned главного — закрываем явно
         g_catHiddenByMinimize = false;
         glogAutoStop(); // на случай закрытия окна в обход finishSession: вернуть gameoptions.xml (loggamelogic)
@@ -10304,7 +10346,7 @@ static CatalogData g_catData;
 static bool g_catDownloading = false;
 static bool g_catFilterSel = false;
 static HWND g_catBtnDownload = nullptr, g_catBtnSource = nullptr, g_catBtnCancel = nullptr, g_catBtnClose = nullptr, g_catBtnBrowse = nullptr, g_catBtnRefresh = nullptr;
-static HWND g_catBtnFile = nullptr, g_catChkTopmost = nullptr;
+static HWND g_catBtnFile = nullptr;
 static int g_catSel = -1;
 static std::wstring g_catWorkDir;
 static HICON g_catIconBig = nullptr, g_catIconSmall = nullptr;
@@ -10839,35 +10881,11 @@ static LRESULT CALLBACK CatProgressSubclassProc(HWND hwnd, UINT msg, WPARAM wp, 
 }
 
 // ----------------------------- общая обработка Drag & Drop / «Из файла…» -----------------------------
-static void catApplyTopmost(bool on) {
-    // Каталог управляет только собственным окном; topmost главного окна — исключительно [Settings] MainTopmost.
-    if (!g_catDlg || !IsWindow(g_catDlg)) return;
-    SetWindowPos(g_catDlg, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-}
-// Переприменить независимый topmost каталога по его галочке (g_main не трогаем).
-static void applyCatalogTopmost() {
-    if (!g_catDlg || !IsWindow(g_catDlg)) return;
-    bool on = g_catChkTopmost ? (SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED)
-                              : (iniGetInt(L"Settings", L"CatalogTopmost", 1) != 0);
-    catApplyTopmost(on);
-}
-
-// Открывает папку (или файл) в Проводнике ПОВЕРХ лаунчера: «Поверх окон» у g_main / каталога
-// снимается (с синхронизацией галочки и ini), Проводнику разрешается выйти на передний план.
+// Открывает папку (или файл) в Проводнике ПОВЕРХ лаунчера: умный «Поверх окон» сбрасывается,
+// Проводнику разрешается выйти на передний план.
 static void openPathInExplorer(const std::wstring& path, bool selectFile) {
     if (path.empty()) return;
-    if (g_main && IsWindow(g_main) && (GetWindowLongPtrW(g_main, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-        g.mainTopmost = false;
-        if (g_chkMainTopmost) SendMessageW(g_chkMainTopmost, BM_SETCHECK, BST_UNCHECKED, 0);
-        iniSetInt(L"Settings", L"MainTopmost", 0);
-    }
-    applyMainTopmost(); // гарантирует HWND_NOTOPMOST, пока галочка «Поверх окон» снята
-    if (g_catDlg && IsWindow(g_catDlg) && (GetWindowLongPtrW(g_catDlg, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-        if (g_catChkTopmost) SendMessageW(g_catChkTopmost, BM_SETCHECK, BST_UNCHECKED, 0);
-        iniSetInt(L"Settings", L"CatalogTopmost", 0);
-        catApplyTopmost(false);
-    }
+    clearSmartTopmost(); // гарантированно снимаем TOPMOST с g_main и каталога перед открытием Проводника
     AllowSetForegroundWindow(ASFW_ANY);
     DWORD attr = GetFileAttributesW(path.c_str());
     bool isDirPath = (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -11085,6 +11103,7 @@ static bool launchInstallerAndWatch(HWND owner, const std::wstring& exePath) {
 
 // Единая обработка сброшенных/выбранных путей для главного окна и KDS Catalog
 static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& paths, bool fromCatalog) {
+    clearSmartTopmost(); // дроп получен — «умный topmost» сразу сбрасываем
     if (paths.empty()) return;
     g_achHoldPopup = true;
     int addedProfiles = 0, updatedProfiles = 0, failed = 0;
@@ -11345,6 +11364,7 @@ static void handleDroppedItems(HWND owner, const std::vector<std::wstring>& path
     }
     g_achHoldPopup = false;
     checkAchievements(true);
+    clearSmartTopmost(); // гарантированно снять TOPMOST после обработки дропа
 }
 
 // ----------------------------- автоподхват архива из «Загрузок» -----------------------------
@@ -11525,27 +11545,22 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int flex[] = { 0, 3 }; // остаток — в «Название» и «Автор»
             fitListColumns(g_catList, base, 6, flex, 2);
         }
-        g_catSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, SC(10), SC(10), SC(240), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
+        g_catSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, SC(10), SC(10), SC(300), SC(26), hwnd, (HMENU)2002, GetModuleHandleW(nullptr), nullptr);
         if (g_catSearch) {
             SendMessageW(g_catSearch, WM_SETFONT, (WPARAM)g_font, TRUE);
             SendMessageW(g_catSearch, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(SC(6), SC(6)));
             SetWindowSubclass(g_catSearch, CatEditSubclassProc, 0xE201, 0);
             SetWindowTheme(g_catSearch, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
-        g_catFilter = mk(hwnd, L"COMBOBOX", L"", 258, 10, 140, 120, 2003,
+        g_catFilter = mk(hwnd, L"COMBOBOX", L"", 318, 10, 140, 120, 2003,
                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_OWNERDRAWVARIABLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL);
         const wchar_t* filters[] = { L"Все", L"КДС 1", L"КДС 2", L".bnd" };
         for (auto f : filters) SendMessageW(g_catFilter, CB_ADDSTRING, 0, (LPARAM)f);
         SendMessageW(g_catFilter, CB_SETCURSEL, 0, 0);
         themeComboBox(g_catFilter, g.darkTheme);
-        g_catBtnRefresh = mkButton(hwnd, L"Обновить", 406, 10, 98, 26, 2004);
-        g_catBtnFile = mkButton(hwnd, L"Из файла…", 512, 10, 98, 26, 2015);
-        g_catChkTopmost = mk(hwnd, L"BUTTON", L"Поверх окон", 618, 10, 112, 24, 2016,
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-        if (g_catChkTopmost) {
-            bool topDef = iniGetInt(L"Settings", L"CatalogTopmost", 1) != 0;
-            SendMessageW(g_catChkTopmost, BM_SETCHECK, topDef ? BST_CHECKED : BST_UNCHECKED, 0);
-        }
+        // Верхняя строка без ручной галочки «Поверх окон»: 4 контрола ровно на всю ширину 10..730 (зазоры 8 px)
+        g_catBtnRefresh = mkButton(hwnd, L"Обновить", 466, 10, 120, 26, 2004);
+        g_catBtnFile = mkButton(hwnd, L"Из файла…", 594, 10, 136, 26, 2015);
         g_catDesc = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL, SC(10), SC(330), SC(720), SC(80), hwnd, (HMENU)2005, GetModuleHandleW(nullptr), nullptr);
         if (g_catDesc) {
             SendMessageW(g_catDesc, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -11617,6 +11632,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (m) {
             auto paths = std::move(m->paths);
             delete m;
+            clearSmartTopmost(); // дроп получен — «умный topmost» сразу сбрасываем
             handleDroppedItems(hwnd, paths, true);
         }
         return 0;
@@ -11740,10 +11756,6 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 std::vector<std::wstring> one{ file };
                 handleDroppedItems(hwnd, one, true);
             }
-        } else if (id == 2016) {
-            bool on = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            catApplyTopmost(on);
-            iniSetInt(L"Settings", L"CatalogTopmost", on ? 1 : 0);
         } else if (id == 2010) {
             if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catStartInstall(g_catData.items[g_catSel]);
         } else if (id == 2014) {
@@ -11865,10 +11877,10 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_dropOverlayOwner == hwnd) dropHideOverlay();
         g_catDlProcessed.clear();
         g_catHiddenByMinimize = false;
-        // Закрытие каталога не должно снимать topmost с главного окна: им владеет только MainTopmost.
+        // Закрытие каталога: «умный topmost» снимаем с g_main и владельца (сам каталог уже разрушается).
         g_catDlg = nullptr;
+        clearSmartTopmost();
         g_catBtnFile = nullptr;
-        g_catChkTopmost = nullptr;
         if (g_catIconBig) { DestroyIcon(g_catIconBig); g_catIconBig = nullptr; }
         if (g_catIconSmall) { DestroyIcon(g_catIconSmall); g_catIconSmall = nullptr; }
         return 0;
@@ -11920,7 +11932,6 @@ static void openCatalogWindow() {
         if (g_catIconBig) SendMessageW(g_catDlg, WM_SETICON, ICON_BIG, (LPARAM)g_catIconBig);
         if (g_catIconSmall) SendMessageW(g_catDlg, WM_SETICON, ICON_SMALL, (LPARAM)g_catIconSmall);
         ShowWindow(g_catDlg, SW_SHOW); UpdateWindow(g_catDlg);
-        if (g_catChkTopmost && SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED) catApplyTopmost(true);
     }
 }
 
@@ -12139,7 +12150,8 @@ benchMark(L"overlay create + hotkeys");
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
-    applyMainTopmost(); // [Settings] MainTopmost=1 — главное окно поверх остальных
+    // «Поверх окон» теперь только на время перетаскивания файла: лёгкий таймер проверяет кнопку мыши и SysDragImage
+    SetTimer(hwnd, TIMER_SMART_DRAG, 120, nullptr);
     showPage(0);
     benchMark(L"ShowWindow+UpdateWindow+showPage(0) [WINDOW VISIBLE]");
 
