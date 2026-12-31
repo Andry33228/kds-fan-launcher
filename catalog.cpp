@@ -231,7 +231,7 @@ bool CatalogParseJson(const std::string& utf8, CatalogData& out, std::wstring& e
 
 // ---------- HTTP ----------
 bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring& err, bool noCache) {
-    HINTERNET sess = WinHttpOpen(L"KDSFanLauncher/1.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET sess = WinHttpOpen(L"KDSFanLauncher/1.1.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!sess) { err = L"WinHttpOpen"; return false; }
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
     wchar_t host[256] = {}, path[8192] = {};
@@ -256,14 +256,19 @@ bool CatalogHttpFetch(const std::wstring& url, std::wstring& body, std::wstring&
     if (status != 200) { err = L"HTTP " + std::to_wstring(status); WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return false; }
     std::string bytes;
     DWORD avail = 0;
-    do {
-        if (!WinHttpQueryDataAvailable(req, &avail)) break;
-        if (avail == 0) break;
-        std::vector<char> buf(avail);
+    constexpr DWORD kReadChunk = 64 * 1024; // 64 КБ на чтение вместо буфера размером с avail
+    std::vector<char> buf(kReadChunk);
+    bool readOk = true;
+    for (;;) {
+        if (!WinHttpQueryDataAvailable(req, &avail)) { readOk = false; break; }
+        if (avail == 0) break; // нормальный конец потока
+        DWORD toRead = (avail < kReadChunk) ? avail : kReadChunk;
         DWORD read = 0;
-        if (WinHttpReadData(req, buf.data(), avail, &read)) bytes.append(buf.data(), read);
-    } while (avail > 0);
+        if (!WinHttpReadData(req, buf.data(), toRead, &read) || read == 0) { readOk = false; break; }
+        bytes.append(buf.data(), read);
+    }
     WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess);
+    if (!readOk) { err = L"ReadData"; return false; }
     // convert UTF-8 bytes -> wstring
     int n = MultiByteToWideChar(CP_UTF8, 0, bytes.c_str(), (int)bytes.size(), nullptr, 0);
     body.resize((size_t)n);
@@ -435,7 +440,7 @@ bool CatalogDownload(const std::wstring& url, const std::wstring& destPath,
                      std::wstring& err) {
     std::wstring part = destPath + L".part";
     DeleteFileW(part.c_str());
-    HINTERNET sess = WinHttpOpen(L"KDSFanLauncher/1.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET sess = WinHttpOpen(L"KDSFanLauncher/1.1.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!sess) { err = L"WinHttpOpen"; return false; }
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
     wchar_t host[256] = {}, path[8192] = {};
@@ -458,21 +463,34 @@ bool CatalogDownload(const std::wstring& url, const std::wstring& destPath,
     if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSize, WINHTTP_NO_HEADER_INDEX)) {
         total = _wtoll(clBuf);
     }
-    HANDLE hf = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE hf = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (hf == INVALID_HANDLE_VALUE) { err = L"CreateFile"; WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); DeleteFileW(part.c_str()); return false; }
+    bool ok = true;
+    // Предаллокация под известный Content-Length (с разумным лимитом): файл сразу нужного размера.
+    // Слишком большой/подозрительный Content-Length игнорируем и качаем без предаллокации.
+    constexpr long long kPreallocLimit = 8LL * 1024 * 1024 * 1024; // 8 ГиБ
+    if (total > 0 && total <= kPreallocLimit) {
+        LARGE_INTEGER li{}; li.QuadPart = total;
+        if (SetFilePointerEx(hf, li, nullptr, FILE_BEGIN)) SetEndOfFile(hf); // best-effort резерв места
+        li.QuadPart = 0;
+        if (!SetFilePointerEx(hf, li, nullptr, FILE_BEGIN)) { ok = false; err = L"SetFilePointer"; }
+    }
     DWORD avail = 0;
     long long downloaded = 0;
     DWORD tick0 = GetTickCount();
     long long lastDownloaded = 0;
     DWORD lastTick = tick0;
-    bool ok = true;
-    do {
+    constexpr DWORD kReadChunk = 64 * 1024; // 64 КБ на чтение
+    std::vector<char> buf(kReadChunk);
+    while (ok) {
         if (cancel.load()) { ok = false; err = L"cancelled"; break; }
         if (!WinHttpQueryDataAvailable(req, &avail)) { ok = false; err = L"QueryData"; break; }
-        if (avail == 0) break;
-        std::vector<char> buf(avail);
+        if (avail == 0) break; // нормальный конец потока
+        DWORD toRead = (avail < kReadChunk) ? avail : kReadChunk;
         DWORD read = 0;
-        if (!WinHttpReadData(req, buf.data(), avail, &read)) { ok = false; err = L"ReadData"; break; }
+        if (!WinHttpReadData(req, buf.data(), toRead, &read)) { ok = false; err = L"ReadData"; break; }
+        if (read == 0) { ok = false; err = L"ReadData"; break; }
         DWORD written = 0;
         if (!WriteFile(hf, buf.data(), read, &written, nullptr) || written != read) { ok = false; err = L"WriteFile"; break; }
         downloaded += read;
@@ -483,7 +501,13 @@ bool CatalogDownload(const std::wstring& url, const std::wstring& destPath,
             lastTick = now; lastDownloaded = downloaded;
             if (progressCb) { DownloadProgress p; p.downloaded = downloaded; p.total = total; p.speedBps = speed; progressCb(p); }
         }
-    } while (avail > 0);
+    }
+    if (ok && total > 0 && downloaded != total) { ok = false; err = L"Content-Length mismatch"; }
+    if (ok) {
+        // финальный SetEndOfFile: актуальный размер = сколько реально скачано
+        LARGE_INTEGER li{}; li.QuadPart = downloaded;
+        if (!SetFilePointerEx(hf, li, nullptr, FILE_BEGIN) || !SetEndOfFile(hf)) { ok = false; err = L"SetEndOfFile"; }
+    }
     CloseHandle(hf);
     WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess);
     if (!ok) { DeleteFileW(part.c_str()); return false; }

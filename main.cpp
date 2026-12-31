@@ -57,7 +57,7 @@
 
 // Единственная константа версии приложения. kds.rc содержит те же числа/строки
 // (FILEVERSION/PRODUCTVERSION и "FileVersion"/"ProductVersion") — держите их синхронными.
-#define KDS_APP_VERSION L"1.1.1"
+#define KDS_APP_VERSION L"1.1.2"
 
 using std::wstring;
 using std::vector;
@@ -257,6 +257,8 @@ bool decodeTga(const std::string& data, TgaImage& out);
 std::vector<TgaSource> findLoadingTgas(const Profile& p);
 // -------- Файл-диагностика сборки --------
 void showFileCheckDialog(HWND owner, const Profile& p);
+static void openPathInExplorer(const std::wstring& path, bool selectFile);
+static LRESULT CALLBACK CatEditSubclassProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 wstring g_bannerSub = L"СЛАДКАЯ МЕСТЬ · FAN LAUNCHER";
 HFONT g_font = nullptr, g_fontBold = nullptr, g_fontCard = nullptr, g_bannerFont = nullptr, g_bannerSubFont = nullptr;
 HBRUSH g_panelBrush = nullptr, g_brushLight = nullptr, g_brushDark = nullptr, g_brushDarkEdit = nullptr;
@@ -2131,10 +2133,30 @@ bool readAllBytes(const wstring& path, std::string& out) {
     return true;
 }
 bool writeAllBytes(const wstring& path, const std::string& data) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(data.data(), (std::streamsize)data.size());
-    return (bool)f;
+    // Последовательная запись через Win32: FILE_FLAG_SEQUENTIAL_SCAN + предаллокация точного размера
+    // (SetFilePointerEx + SetEndOfFile) и корректная установка конечного размера после записи.
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    LARGE_INTEGER li{};
+    li.QuadPart = (LONGLONG)data.size();
+    // предаллокация точного размера (для 0 — обрезка); при неудаче просто пишем с начала файла
+    if (SetFilePointerEx(hf, li, nullptr, FILE_BEGIN)) SetEndOfFile(hf);
+    li.QuadPart = 0;
+    if (!SetFilePointerEx(hf, li, nullptr, FILE_BEGIN)) ok = false;
+    const char* p = data.data();
+    size_t left = data.size();
+    while (ok && left > 0) {
+        DWORD chunk = (DWORD)(left > (1u << 20) ? (1u << 20) : left);
+        DWORD written = 0;
+        if (!WriteFile(hf, p, chunk, &written, nullptr) || written != chunk) { ok = false; break; }
+        p += chunk; left -= chunk;
+    }
+    li.QuadPart = (LONGLONG)(data.size() - left);
+    if (!SetFilePointerEx(hf, li, nullptr, FILE_BEGIN) || !SetEndOfFile(hf)) ok = false; // финальный размер = сколько реально записано
+    CloseHandle(hf);
+    return ok;
 }
 void backupOnce(const wstring& src, const wstring& dstDir, const wstring& fileName) {
     if (!fileExists(src)) return;
@@ -3422,7 +3444,7 @@ static bool applyMutatorsEx(const Profile& p, double woodyF, double neighF, doub
             wstring doc = decodeXmlBytes(data);
             wstring v = getAttrW(doc, L"level", L"angrytime");
             if (!v.empty()) {
-                long nv = (long)lrint((double)wcstol(v.c_str(), nullptr, 10) * angryF);
+                long nv = (long)std::lround((double)wcstol(v.c_str(), nullptr, 10) * angryF);
                 doc = setAttrW(doc, L"level", L"angrytime", std::to_wstring(nv));
                 std::string enc;
                 if (encodeLikeOriginal(data, doc, enc)) { data = enc; touched = true; }
@@ -3453,20 +3475,29 @@ bool applyMutators(const Profile& p, double woodyF, double neighF, double angryF
 // ----------------------------- диагностика файлов сборки -----------------------------
 static HWND g_fcDlg = nullptr;
 static std::wstring g_fcReport;
+static HFONT g_fcFont = nullptr;
 
 LRESULT CALLBACK FileCheckWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         applyDwmDarkMode(hwnd, g.darkTheme);
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_fcReport.c_str(),
+        // Без системных WS_BORDER / WS_EX_CLIENTEDGE: мягкая 1 px рамка рисуется CatEditSubclassProc
+        // (как у EDIT в каталоге); прокрутка — свой тёмный/светлый скроллбар через SetWindowTheme.
+        HWND hEdit = CreateWindowExW(0, L"EDIT", g_fcReport.c_str(),
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
             SC(12), SC(12), SC(560), SC(260), hwnd, (HMENU)(INT_PTR)3001, GetModuleHandleW(nullptr), nullptr);
-        // моноширинный шрифт для отчёта
-        {
-            HFONT hf = CreateFontW(SC(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        // моноширинный шрифт для отчёта (создаётся один раз на процесс)
+        if (!g_fcFont) {
+            g_fcFont = CreateFontW(SC(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                 DEFAULT_QUALITY, FF_DONTCARE, L"Consolas");
-            SendDlgItemMessageW(hwnd, 3001, WM_SETFONT, (WPARAM)hf, TRUE);
+        }
+        if (g_fcFont) SendDlgItemMessageW(hwnd, 3001, WM_SETFONT, (WPARAM)g_fcFont, TRUE);
+        if (hEdit) {
+            // EM_SETMARGINS — ПОСЛЕ WM_SETFONT: смена шрифта сбрасывает поля на дефолтные
+            SendMessageW(hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(SC(6), SC(6)));
+            SetWindowSubclass(hEdit, CatEditSubclassProc, 0xE301, 0);
+            setWindowThemeSafe(hEdit, g.darkTheme ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
         mkButton(hwnd, L"Скопировать отчёт", 12, 284, 140, 32, 3002);
         mkButton(hwnd, L"Закрыть", 432, 284, 140, 32, 3003);
@@ -3478,9 +3509,11 @@ LRESULT CALLBACK FileCheckWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = (HDC)wp;
         HWND hCtrl = (HWND)lp;
         if (GetDlgCtrlID(hCtrl) == 3001) { // EDIT отчёта
-            SetBkMode(hdc, TRANSPARENT);
+            // OPAQUE + фон кисти EDIT: без этого read-only EDIT при прокрутке оставляет «кашу» из строк
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, g.darkTheme ? COL_DARK_EDIT : COL_LIGHT_CARD);
             SetTextColor(hdc, g.darkTheme ? COL_DARK_TEXT : RGB(42, 33, 19));
-            return (LRESULT)(g.darkTheme ? g_brushDarkEdit : g_brushLight);
+            return (LRESULT)(g.darkTheme ? g_brushDarkEdit : g_brushCardLight);
         }
         break;
     }
@@ -3675,7 +3708,14 @@ void showFileCheckDialog(HWND owner, const Profile& pr) {
     }
     g_fcReport += L"\r\nОтчёт сгенерирован лаунчером KDSFanLauncher.\r\n";
 
+    // Win32 Owner окна отчёта — всегда g_main (как у остальных owned-окон лаунчера)
+    HWND ownerHwnd = (g_main && IsWindow(g_main)) ? g_main : owner;
     if (g_fcDlg) {
+        if (IsIconic(g_fcDlg)) ShowWindow(g_fcDlg, SW_RESTORE);
+        // окно уже открыто — обновить отчёт (мог быть выбран другой профиль) и прокрутить к началу
+        SetDlgItemTextW(g_fcDlg, 3001, g_fcReport.c_str());
+        SendDlgItemMessageW(g_fcDlg, 3001, EM_SETSEL, 0, 0);
+        SendDlgItemMessageW(g_fcDlg, 3001, WM_VSCROLL, SB_TOP, 0);
         SetWindowPos(g_fcDlg, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         SetForegroundWindow(g_fcDlg);
         return;
@@ -3689,8 +3729,28 @@ void showFileCheckDialog(HWND owner, const Profile& pr) {
     RegisterClassW(&wc);
     HWND dlg = CreateWindowExW(WS_EX_OVERLAPPEDWINDOW, L"KDS FileCheck", L"Проверка файлов сборки",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, SC(600), SC(360), owner, nullptr, GetModuleHandleW(nullptr), nullptr);
-    ShowWindow(dlg, SW_SHOW);
+        CW_USEDEFAULT, CW_USEDEFAULT, SC(600), SC(360), ownerHwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (dlg) {
+        g_fcDlg = dlg; // без этого смена темы и повторное открытие не находили окно отчёта
+        // clamp в рабочую область монитора (не уезжает за край экрана)
+        RECT work{};
+        MONITORINFO mi{ sizeof(mi) };
+        HMONITOR mon = MonitorFromWindow(ownerHwnd ? ownerHwnd : dlg, MONITOR_DEFAULTTONEAREST);
+        if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+        else SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        RECT rc{}; GetWindowRect(dlg, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        int x = rc.left, y = rc.top;
+        if (work.right > work.left && work.bottom > work.top) {
+            if (x + w > work.right) x = work.right - w;
+            if (y + h > work.bottom) y = work.bottom - h;
+            if (x < work.left) x = work.left;
+            if (y < work.top) y = work.top;
+        }
+        if (x != rc.left || y != rc.top)
+            SetWindowPos(dlg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(dlg, SW_SHOW);
+    }
 }
 bool parseZipCentral(const std::string& bytes, std::vector<ZipEntryInfo>& out) {
     out.clear();
@@ -5565,6 +5625,11 @@ void applyTheme(bool dark) {
     if (g_fcDlg) {
         SetClassLongPtrW(g_fcDlg, GCLP_HBRBACKGROUND, (LONG_PTR)(dark ? g_brushDark : g_brushLight));
         applyDwmDarkMode(g_fcDlg, dark);
+        // EDIT отчёта: обновляем тему скроллбара (тёмный/светлый) и перекрашиваем
+        if (HWND hEdit = GetDlgItem(g_fcDlg, 3001)) {
+            setWindowThemeSafe(hEdit, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+            InvalidateRect(hEdit, nullptr, TRUE);
+        }
         RedrawWindow(g_fcDlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     if (g_pbDlg) applyDwmDarkMode(g_pbDlg, dark);
@@ -9425,7 +9490,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Profile* pr = activeProfile();
             int idx = (id == ID_PROF_OPEN) ? ListView_GetNextItem(g_profList, -1, LVNI_SELECTED) : -1;
             if (idx >= 0 && idx < (int)g.profiles.size()) pr = &g.profiles[idx];
-            if (pr) ShellExecuteW(hwnd, L"explore", pr->dir.c_str(), nullptr, nullptr, SW_SHOW);
+            if (pr) openPathInExplorer(pr->dir, false);
             return 0;
         }
         case ID_CHECK_FILES: {
@@ -9865,7 +9930,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 wstring callLog = parentDir(activeExeFull()) + L"\\Call.log";
                 if (fileExists(callLog)) { best = callLog; have = true; }
             }
-            if (have) ShellExecuteW(hwnd, L"open", best.c_str(), nullptr, nullptr, SW_SHOW);
+            if (have) openPathInExplorer(best, false);
             else MessageBoxW(hwnd, L"Логи не найдены. Включи loggamelogic / logpaintserver выше, нажми «Применить» и запусти игру.",
                              L"Логи", MB_OK | MB_ICONINFORMATION);
             return 0;
@@ -9976,7 +10041,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             wstring dir = documentsDir() + L"\\JoWooD\\" + folder;
             ensureDir(dir);
-            ShellExecuteW(hwnd, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOW);
+            openPathInExplorer(dir, false);
             return 0;
         }
         case ID_SET_EXPORT: exportJson(); return 0;
@@ -10258,6 +10323,8 @@ static void catUpdateButtons();
 static void catStopDownloadWatch(HWND timerHwnd = nullptr);
 static bool catStartDownloadWatch();
 static void catDlWatchTick(HWND hwnd);
+static std::wstring catSafeItemId(const std::wstring& id);
+static bool catIsItemInstalled(const CatalogItem& it);
 
 static std::wstring catInstallDir() {
     wchar_t buf[1024] = {};
@@ -10274,7 +10341,8 @@ static void catUpdateDetails() {
     if (idx < 0 || idx >= (int)g_catData.items.size()) { SetWindowTextW(g_catDesc, L""); return; }
     auto& it = g_catData.items[idx];
     std::wstring sizeStr = (it.sizeMb > 0) ? (std::to_wstring(it.sizeMb) + L" МБ") : L"неизвестен";
-    std::wstring txt = it.description + L"\r\n\r\nАвтор: " + it.author + L"   Версия: " + it.version + L"   Размер: " + sizeStr;
+    std::wstring txt = (catIsItemInstalled(it) ? L"✓ Установлено\r\n\r\n" : L"") +
+                       it.description + L"\r\n\r\nАвтор: " + it.author + L"   Версия: " + it.version + L"   Размер: " + sizeStr;
     SetWindowTextW(g_catDesc, txt.c_str());
 }
 static void catUpdateButtons() {
@@ -10389,6 +10457,8 @@ static void catPopulate() {
         auto& it = g_catData.items[i];
         std::wstring partStr = (it.part == 2) ? L"КДС 2" : (it.part == 1 ? L"КДС 1" : L"—");
         std::wstring sizeStr = (it.sizeMb > 0) ? (std::to_wstring(it.sizeMb) + L" МБ") : L"—";
+        // «Способ» = режим загрузки; для уже установленной в Mods\<sanitized_id> сборки — статус
+        std::wstring modeStr = catIsItemInstalled(it) ? L"✓ Установлено" : it.mode;
         LVITEMW lvi{}; lvi.mask = LVIF_TEXT | LVIF_PARAM;
         lvi.iItem = ListView_GetItemCount(g_catList);
         lvi.pszText = (LPWSTR)it.name.c_str();
@@ -10399,7 +10469,7 @@ static void catPopulate() {
         ListView_SetItemText(g_catList, idx, 2, (LPWSTR)it.type.c_str());
         ListView_SetItemText(g_catList, idx, 3, (LPWSTR)it.author.c_str());
         ListView_SetItemText(g_catList, idx, 4, (LPWSTR)sizeStr.c_str());
-        ListView_SetItemText(g_catList, idx, 5, (LPWSTR)it.mode.c_str());
+        ListView_SetItemText(g_catList, idx, 5, (LPWSTR)modeStr.c_str());
     }
     // восстановить выделение, если выбранный элемент остался видимым после фильтра/поиска
     int newRow = -1;
@@ -10416,7 +10486,7 @@ static void catPopulate() {
         ListView_SetItemState(g_catList, newRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
     {
-        const int base[] = { 195, 60, 55, 200, 75, 85 };
+        const int base[] = { 195, 60, 55, 200, 75, 110 };
         const int flex[] = { 0, 3 };
         fitListColumns(g_catList, base, 6, flex, 2);
     }
@@ -10446,6 +10516,24 @@ static std::wstring catSafeItemId(const std::wstring& id) {
     if (r.empty()) r = L"item";
     if (r.size() > 80) r.resize(80);
     return r;
+}
+// Установлена ли сборка каталога: в g.profiles есть профиль, чья папка лежит в Mods\<sanitized_id>
+// (или в текущей папке установки каталога \<sanitized_id>). Сравнение через normPath.
+static bool catIsItemInstalled(const CatalogItem& it) {
+    if (it.id.empty()) return false;
+    std::wstring safeId = catSafeItemId(it.id);
+    std::wstring bases[2] = { catInstallDir() + L"\\" + safeId, exeDir() + L"\\Mods\\" + safeId };
+    for (const Profile& pr : g.profiles) {
+        std::wstring pd = normPath(pr.dir);
+        if (pd.empty()) continue;
+        for (const auto& b : bases) {
+            std::wstring nb = normPath(b);
+            if (nb.empty()) continue;
+            if (pd == nb) return true;
+            if (pd.size() > nb.size() && pd.compare(0, nb.size(), nb) == 0 && pd[nb.size()] == L'\\') return true;
+        }
+    }
+    return false;
 }
 
 static void catalogLoadCache() {
@@ -10505,8 +10593,7 @@ static void catalogOnThemeChanged() {
 }
 static void catRevealInExplorer(const std::wstring& path) {
     if (path.empty()) return;
-    std::wstring params = L"/select,\"" + path + L"\"";
-    ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+    openPathInExplorer(path, true);
 }
 static std::wstring catTempDownloadPath(const std::wstring& id) {
     wchar_t tmp[MAX_PATH] = {};
@@ -10676,16 +10763,29 @@ static void catInvokePrimaryButton(HWND catHwnd) {
 
 // Мягкая 1 px рамка вокруг EDIT каталога (без системных WS_BORDER / WS_EX_CLIENTEDGE)
 static LRESULT CALLBACK CatEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    if (msg == WM_NCPAINT) return 0;
+    if (msg == WM_NCPAINT) {
+        // без WS_VSCROLL неклиентской области (рамки) нет — гасим; со скроллбаром отдаём отрисовку системе,
+        // чтобы он рисовался темой DarkMode_Explorer/Explorer и оставался рабочим
+        if (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VSCROLL) return DefSubclassProc(hwnd, msg, wp, lp);
+        return 0;
+    }
     if (msg == WM_PAINT) {
         LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
         HDC dc = GetDC(hwnd);
         if (dc) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            HBRUSH fb = CreateSolidBrush(cardBorderColor());
-            FrameRect(dc, &rc, fb);
-            DeleteObject(fb);
+            // кисть рамки кэшируется по теме (без CreateSolidBrush на каждую перерисовку/WM_PAINT)
+            static HBRUSH sBorderDark = nullptr, sBorderLight = nullptr;
+            HBRUSH fb = nullptr;
+            if (g.darkTheme) {
+                if (!sBorderDark) sBorderDark = CreateSolidBrush(COL_DARK_CARD_BORDER);
+                fb = sBorderDark;
+            } else {
+                if (!sBorderLight) sBorderLight = CreateSolidBrush(COL_LIGHT_CARD_BORDER);
+                fb = sBorderLight;
+            }
+            if (fb) FrameRect(dc, &rc, fb);
             ReleaseDC(hwnd, dc);
         }
         return r;
@@ -10751,6 +10851,49 @@ static void applyCatalogTopmost() {
     bool on = g_catChkTopmost ? (SendMessageW(g_catChkTopmost, BM_GETCHECK, 0, 0) == BST_CHECKED)
                               : (iniGetInt(L"Settings", L"CatalogTopmost", 1) != 0);
     catApplyTopmost(on);
+}
+
+// Открывает папку (или файл) в Проводнике ПОВЕРХ лаунчера: «Поверх окон» у g_main / каталога
+// снимается (с синхронизацией галочки и ini), Проводнику разрешается выйти на передний план.
+static void openPathInExplorer(const std::wstring& path, bool selectFile) {
+    if (path.empty()) return;
+    if (g_main && IsWindow(g_main) && (GetWindowLongPtrW(g_main, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        g.mainTopmost = false;
+        if (g_chkMainTopmost) SendMessageW(g_chkMainTopmost, BM_SETCHECK, BST_UNCHECKED, 0);
+        iniSetInt(L"Settings", L"MainTopmost", 0);
+    }
+    applyMainTopmost(); // гарантирует HWND_NOTOPMOST, пока галочка «Поверх окон» снята
+    if (g_catDlg && IsWindow(g_catDlg) && (GetWindowLongPtrW(g_catDlg, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        if (g_catChkTopmost) SendMessageW(g_catChkTopmost, BM_SETCHECK, BST_UNCHECKED, 0);
+        iniSetInt(L"Settings", L"CatalogTopmost", 0);
+        catApplyTopmost(false);
+    }
+    AllowSetForegroundWindow(ASFW_ANY);
+    DWORD attr = GetFileAttributesW(path.c_str());
+    bool isDirPath = (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    std::wstring openTarget = path;
+    if (attr == INVALID_FILE_ATTRIBUTES && !selectFile) {
+        // путь уже не существует — открываем ближайшую существующую родительскую папку
+        std::wstring p = path;
+        for (;;) {
+            std::wstring par = parentDir(p);
+            if (par.empty() || par == p) break;
+            p = par;
+            DWORD a = GetFileAttributesW(p.c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0) { openTarget = p; isDirPath = true; break; }
+        }
+    }
+    if (selectFile) {
+        // открыть папку в Проводнике с выделением файла/папки
+        std::wstring params = L"/select,\"" + path + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+    } else if (isDirPath) {
+        std::wstring params = L"\"" + openTarget + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+    } else {
+        // файл (например, «Открыть последний лог») — открыть связанной программой поверх лаунчера
+        ShellExecuteW(nullptr, L"open", openTarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 static bool catEndsWith(const std::wstring& s, const wchar_t* ext) {
     size_t n = wcslen(ext);
@@ -11378,7 +11521,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         addCol(g_catList, 4, L"Размер", 75);
         addCol(g_catList, 5, L"Способ", 85);
         {
-            const int base[] = { 195, 60, 55, 200, 75, 85 };
+            const int base[] = { 195, 60, 55, 200, 75, 110 };
             const int flex[] = { 0, 3 }; // остаток — в «Название» и «Автор»
             fitListColumns(g_catList, base, 6, flex, 2);
         }
@@ -11547,13 +11690,14 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 2) {
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Сохранено в backups\\catalog");
             if (MessageBoxW(hwnd, L"Файл сохранён в backups\\catalog. Открыть папку?", L"Каталог", MB_YESNO | MB_ICONINFORMATION) == IDYES && !msg.empty())
-                ShellExecuteW(hwnd, L"open", msg.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                openPathInExplorer(msg, false);
             return 0;
         }
         if (wp) {
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Установлено");
             saveData();
             refreshAllLists();
+            catPopulate(); // обновить статусы «✓ Установлено» в списке каталога
             if (g_catSel >= 0 && g_catSel < (int)g_catData.items.size()) catUpdateDetails();
             int selIdx = g_catPendingProfileSel.exchange(-1);
             if (selIdx >= 0) selectProfileRow(selIdx);
@@ -11568,6 +11712,7 @@ static LRESULT CALLBACK CatWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp), code = HIWORD(wp);
         if (id == 2002 && code == EN_CHANGE) { catPopulate(); return 0; }
         if (id == 2003 && code == CBN_SELCHANGE) { catPopulate(); return 0; }
+        if (id == 2006 && code == EN_CHANGE) { catPopulate(); return 0; } // смена папки установки — пересчитать «✓ Установлено»
         if (id == 2004) {
             if (g_catStatus) SetWindowTextW(g_catStatus, L"Обновление каталога…");
             CatalogStartRefresh([](bool ok, const std::wstring& err) {

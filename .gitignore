@@ -21,3 +21,10 @@ page_bg_raw.png
 kds-launcher-data.json
 preview_*.png
 wrappers/ddraw.dll
+
+# ---- локальные настройки агентов OpenCode ----
+.opencode/
+
+# ---- пользовательские сборки и рабочий кэш каталога (не коммитим) ----
+Mods/
+catalog-cache.json
